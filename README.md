@@ -106,6 +106,7 @@ See [deploy/config.example.json](deploy/config.example.json). The appservice fil
 | `matrixMcpBin` | `matrix-mcp` (≥ the commit with `MATRIX_MCPL_RAW_CONTENT` and `MATRIX_MCP_TOOLS`) |
 | `bridgePluginDir`, `bridgePlugin` | the bridge for `--plugin-dir` (id `mcpl-bridge@inline`) |
 | `claudeConfigDir`, `agentsEnvFile`, `handMemoryMax`, `maxSessions` | see above |
+| `livenessIgnoreOlderProcesses` | `list stopped`/`delete` check that nothing of the hand still runs and refuse when any process of the agents user is unreadable (upstream). On a host where hands share their uid with the user's own non-dumpable daemons (systemd --user, ssh-agent, gpg-agent) that is always; with `true`, an unreadable process that started before the hand's first launch — it cannot descend from the hand — no longer blocks. Default `false` |
 
 Run as a systemd user unit next to the hands' tmux server ([deploy/](deploy/)):
 `npm ci && npm run build && node dist/src/main.js`.

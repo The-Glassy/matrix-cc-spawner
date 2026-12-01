@@ -221,9 +221,22 @@ const fs = require('node:fs'), path = require('node:path');
 const errno = e => ['EACCES','EPERM','ENOENT','ESRCH','EIO','ENOTDIR','EMFILE','ENFILE','EINVAL','ENOSYS','EOVERFLOW','ELOOP','ENXIO','ENOMEM','EBADF','EBUSY'].includes(e?.code) ? e.code : 'unexpected';
 const gone = e => e.code === 'ENOENT' || e.code === 'ESRCH';
 const diagnostics = [];
-let running = false, ambiguous = 0, stage = 'setup';
+let running = false, ambiguous = 0, exempt = 0, stage = 'setup';
 try {
 const entries = JSON.parse(process.argv[1]), panes = JSON.parse(process.argv[2] || '[]');
+// Opt-in (livenessIgnoreOlderProcesses): epoch ms of this hand's first launch. A process that
+// started before it cannot descend from the hand; see olderThanHand below.
+const notBefore = Number(process.argv[3] || NaN);
+let bootMs;
+function startedMs(start) {
+  // /proc/<pid>/stat field 22 counts USER_HZ ticks since boot. USER_HZ is 100 on Linux; a larger
+  // real rate would only make a process look younger, never older, so this cannot over-exempt.
+  if (bootMs === undefined) {
+    const line = fs.readFileSync('/proc/stat', 'utf8').split('\n').find(l => l.startsWith('btime '));
+    bootMs = line && /^btime \d+$/.test(line) ? Number(line.slice(6)) * 1000 : NaN;
+  }
+  return bootMs + Number(start) * 10;
+}
 const uid = fs.statSync('/proc/self').uid;
 const dirs = [...new Set(entries.flatMap(e => [e.handDir, e.workDir].filter(Boolean)))];
 const exactCwds = entries.map(e => e.implicitWorkDir).filter(Boolean);
@@ -309,14 +322,27 @@ for (const pid of fs.readdirSync('/proc').filter(p => /^\d+$/.test(p) && +p !== 
   // Permission evidence is sticky, even if subsequent fields or the directory
   // disappear. Do not reclassify a denied process by name, state or new owner.
   const denied = failures.find(({e}) => e.code === 'EACCES' || e.code === 'EPERM');
-  if (failures.length && (!disappeared || denied)) {
+  // The one exception, opt-in: a process whose start time — read before and after, unchanged, so
+  // not a reused PID — is earlier than the hand's first launch cannot be the hand's or descend
+  // from it (a child starts after its parent). Only environment, cwd and task reads may have been
+  // denied; its command line was read and checked above. Typical: the user's own systemd, (sd-pam),
+  // ssh-agent and gpg-agent on a host where hands share the user's uid.
+  const olderThanHand = () => {
+    if (!Number.isFinite(notBefore) || !denied || disappeared || !before) return false;
+    if (failures.some(f => !['environ', 'cwd', 'task-list'].includes(f.stage))) return false;
+    try { return startedMs(before.start) < notBefore - 1000; } catch { return false; }
+  };
+  if (failures.length && olderThanHand()) {
+    exempt++;
+  } else if (failures.length && (!disappeared || denied)) {
     const failure = denied || failures[0];
     diagnostics.push({pid: +pid, errno: errno(failure.e), stage: failure.stage,
       classification: 'ambiguous', otherPaneAncestry: otherPane(+pid), ...hints(base)});
     ambiguous++;
   }
 }
-if (diagnostics.length) console.log(JSON.stringify({running, error: !running && ambiguous ? 'unreadable-process' : undefined, ambiguous, unreadable: diagnostics.length, diagnostics}));
+if (diagnostics.length) console.log(JSON.stringify({running, error: !running && ambiguous ? 'unreadable-process' : undefined, ambiguous, unreadable: diagnostics.length, diagnostics, ...(exempt ? {olderThanHand: exempt} : {})}));
+else if (exempt) console.log(JSON.stringify({running, ambiguous: 0, unreadable: 0, diagnostics: [], olderThanHand: exempt}));
 else console.log(JSON.stringify(running));
 } catch(e) {
   console.log(JSON.stringify({error: 'helper-error', errno: errno(e), stage, unreadable: diagnostics.length, diagnostics}));
@@ -350,8 +376,10 @@ export async function handStopped(host: AgentHost, tmux: Tmux, cfg: SpawnerConfi
     return [];
   });
   const panes = await paneRoots();
+  const firstLaunch = Math.min(...entries.map(e => Date.parse(e.spawnedAt)));
+  const notBefore = cfg.livenessIgnoreOlderProcesses && Number.isFinite(firstLaunch) ? [String(firstLaunch)] : [];
   const { stdout } = await helperExec(() => host.exec(cfg.nodeBin, ['-e', HAND_PROCESSES_JS,
-    JSON.stringify(entries.map(({ handDir, workDir, sessionId }) => ({ handDir, workDir, implicitWorkDir: workDir ? undefined : cfg.projectDir, sessionId }))), JSON.stringify(panes)]));
+    JSON.stringify(entries.map(({ handDir, workDir, sessionId }) => ({ handDir, workDir, implicitWorkDir: workDir ? undefined : cfg.projectDir, sessionId }))), JSON.stringify(panes), ...notBefore]));
   let result;
   try { result = JSON.parse(stdout); } catch { return fail('invalid-response'); }
   if (typeof result === 'boolean') return !result;

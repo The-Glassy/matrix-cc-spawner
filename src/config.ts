@@ -101,6 +101,11 @@ export interface SpawnerConfig {
   /** Load the bridge plugin for the hands' sessions only (`--plugin-dir`),
    *  instead of an install that every Claude Code session of the user sees. */
   bridgePluginDir?: string;
+  /** `list stopped`/`delete` liveness: do not let an unreadable process of the agents user block
+   *  when it started before the hand's first launch (it cannot descend from the hand). For hosts
+   *  where hands share a uid with long-lived non-dumpable daemons (systemd --user, ssh-agent).
+   *  Default false: upstream's rule, every unreadable same-uid process blocks. */
+  livenessIgnoreOlderProcesses?: boolean;
   /** Per-hand memory cap: each hand runs in its own systemd user scope with
    *  this MemoryMax (e.g. "4G"). Empty ⇒ no scope. */
   handMemoryMax?: string;

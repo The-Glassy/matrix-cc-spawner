@@ -31,5 +31,6 @@
   "bridgePlugin": "mcpl-bridge@inline",
   "bridgePluginDir": "/home/glassy/.local/opt/mxspawner/bridge/plugins/mcpl-bridge",
   "handMemoryMax": "4G",
-  "attributionHeaders": {}
+  "attributionHeaders": {},
+  "livenessIgnoreOlderProcesses": true
 }
