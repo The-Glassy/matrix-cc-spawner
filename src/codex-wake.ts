@@ -1,15 +1,22 @@
 import type { BotEntry, Registry } from './registry.js';
-import type { ZulipMessage } from './zulip.js';
+import type { IncomingMessage } from './mcpl-client.js';
 import type { Notifier } from './notifier.js';
 import { QUEUE_FAILURE } from './codex.js';
 
-/** Flags must be fetched as the HAND: spawner flags describe the spawner. */
-export function addressed(e: BotEntry, m: ZulipMessage): boolean {
-  return e.engine === 'codex' && e.status === 'alive' && m.type === 'stream' &&
-    m.stream_id === e.streamId && m.subject.toLowerCase() === e.topic.toLowerCase() &&
-    m.sender_id !== e.botUserId && Boolean(m.flags?.includes('mentioned'));
+/**
+ * Is this home-room message addressed to the Codex hand? Its intentional
+ * mentions say so; a client that sends none (old clients) names the hand's id
+ * or display name at a word boundary — the rule matrix-mcp applies for a
+ * Claude hand. The spawner reads the message decrypted, as a room member.
+ */
+export function addressed(e: BotEntry, m: IncomingMessage, displayName?: string): boolean {
+  if (e.engine !== 'codex' || e.status !== 'alive' || m.roomId !== e.roomId || m.sender === e.botUserId || m.undecryptable || m.editOf) return false;
+  if (m.mentionedUserIds !== undefined) return m.mentionedUserIds.includes(e.botUserId);
+  const text = m.body.toLowerCase();
+  const local = e.botUserId.slice(1, e.botUserId.indexOf(':'));
+  return [e.botUserId, local, displayName ?? ''].some((name) => name !== '' &&
+    new RegExp(`(?<![\\w@])${name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\w)`).test(text));
 }
-
 const MAX_PENDING = 20;
 const NOTICE_INTERVAL_MS = 60_000;
 
@@ -22,22 +29,21 @@ export class CodexWake {
     this.startup.delete(e);
   }
 
-  private candidates = new Map<BotEntry, number[]>();
+  private candidates = new Map<BotEntry, IncomingMessage[]>();
   private checks = new Map<BotEntry, Promise<void>>();
   private pending = new Map<BotEntry, number>();
   private tails = new Map<BotEntry, Promise<void>>();
   private lastNotice = new WeakMap<BotEntry, number>();
   private notifying = new WeakSet<BotEntry>();
   constructor(private registry: Registry, private notifier: Notifier,
-    private asHand: (e: BotEntry, id: number) => Promise<ZulipMessage | undefined>,
+    private displayName: (e: BotEntry) => string | undefined,
     private queue: (e: BotEntry, text: string) => Promise<void>,
     private delay = () => new Promise<void>((r) => setTimeout(r, 1000)),
     private now = Date.now) {}
 
-  onMessage(m: ZulipMessage): void {
+  onMessage(m: IncomingMessage): void {
     for (const e of [...this.registry.alive(), ...(this.registry.provisioning?.() ?? [])]) {
-      if (e.engine !== 'codex' || m.type !== 'stream' || m.stream_id !== e.streamId ||
-          m.subject.toLowerCase() !== e.topic.toLowerCase() || m.sender_id === e.botUserId) continue;
+      if (e.engine !== 'codex' || m.roomId !== e.roomId || m.sender === e.botUserId) continue;
       if (e.status === 'provisioning' && !this.startup.has(e)) {
         let resolve!: () => void;
         const promise = new Promise<void>((r) => { resolve = r; });
@@ -49,26 +55,21 @@ export class CodexWake {
         this.candidates.set(e, candidates);
       }
       // Retain the newest candidates, so a burst of ambient messages cannot
-      // reserve all intake slots against the next mention. Addressing is still
-      // unknown here: overload and lookup failures must never post to chat.
+      // reserve all intake slots against the next mention. Addressing is
+      // decided after startup: overload must never post to chat.
       if (candidates.length >= MAX_PENDING) {
         candidates.shift();
         console.warn('[codex wake] addressing intake full; dropped oldest candidate');
       }
-      candidates.push(m.id);
+      candidates.push(m);
       if (!this.checks.has(e)) {
         const check = Promise.resolve().then(async () => {
           try {
             await this.startup.get(e)?.promise;
             while (candidates.length && e.status === 'alive') {
-              const id = candidates.shift()!;
-              if (id <= (e.codexCatchupThrough ?? 0)) continue;
-              try {
-                const own = await this.asHand(e, id);
-                if (own && addressed(e, own)) await this.admit(e, own);
-              } catch (err) {
-                console.error('[codex wake] addressing lookup failed', err);
-              }
+              const candidate = candidates.shift()!;
+              if (candidate.timestampMs <= (e.codexCatchupThrough ?? 0)) continue;
+              if (addressed(e, candidate, this.displayName(e))) await this.admit(e, candidate);
             }
           } finally {
             this.candidates.delete(e);
@@ -81,7 +82,7 @@ export class CodexWake {
   }
 
   /** Only confirmed addressed messages may consume wake slots or post errors. */
-  private async admit(e: BotEntry, own: ZulipMessage): Promise<void> {
+  private async admit(e: BotEntry, own: IncomingMessage): Promise<void> {
     if ((this.pending.get(e) ?? 0) >= MAX_PENDING) {
       await this.notice(e);
       return;
@@ -90,7 +91,8 @@ export class CodexWake {
     const next = (this.tails.get(e) ?? Promise.resolve()).then(async () => {
       if (e.status !== 'alive') return;
       if (!e.sessionId) throw new Error('missing Codex session id');
-      await this.queue(e, `From ${own.sender_full_name} in #${e.streamName} > ${own.subject}:\n${own.content}`);
+      const thread = own.threadId ? `, thread ${own.threadId}` : '';
+      await this.queue(e, `From ${own.senderName} (${own.sender}) in "${e.roomName}" (${e.roomId}${thread}), message ${own.messageId}:\n${own.body}`);
       await this.delay();
     }).catch(async (err) => {
       console.error('[codex wake]', err);

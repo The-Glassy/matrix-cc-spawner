@@ -1,7 +1,8 @@
 /**
  * Launcher — turns a spawn into a running interactive `claude` in a detached
- * tmux session owned by the agents user, wired to Zulip through the
- * mcpl-bridge plugin (dev channel) hosting zulip_mcp.
+ * tmux session owned by the agents user, wired to Matrix through the
+ * mcpl-bridge plugin (dev channel) hosting matrix-mcp. Each hand runs in its
+ * own systemd user scope with a memory cap (handMemoryMax).
  *
  * Startup screens are handled from the pane (upstream's capture-pane /
  * send-keys handshake):
@@ -27,8 +28,13 @@ export interface LaunchRequest {
   seedFile: string;
   /** Who spawned it (attribution header placeholder). */
   spawnedBy: string;
-  streamName: string;
-  topic: string;
+  roomName: string;
+  roomId: string;
+}
+
+/** A unique, valid unit name for a hand's scope. */
+export function scopeUnit(tmuxSession: string, now = Date.now()): string {
+  return `hand-${tmuxSession.replace(/[^A-Za-z0-9:_.-]/g, '_')}-${now.toString(36)}.scope`;
 }
 
 export const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -39,7 +45,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /**
  * Claude Code remembers an MCP server that failed to connect and skips it for
  * ~15 minutes (mcp-needs-auth-cache.json), for EVERY session of the user. One
- * hand whose bridge failed would leave the next ones without Zulip, so the
+ * hand whose bridge failed would leave the next ones without Matrix, so the
  * bridge plugin's entries are dropped before each launch. Best effort: it never
  * stops a launch.
  */
@@ -53,12 +59,19 @@ export function buildCommand(cfg: SpawnerConfig, req: LaunchRequest): string {
   // claude on inherited credentials or an empty prompt.
   const parts: string[] = [];
   if (cfg.agentsEnvFile) parts.push(`set -a && . ${shq(cfg.agentsEnvFile)} && set +a &&`);
+  if (cfg.claudeConfigDir) parts.push(`export CLAUDE_CONFIG_DIR=${shq(cfg.claudeConfigDir)} &&`);
   parts.push(`test -r ${shq(req.seedFile)} &&`);
   const plugin = cfg.bridgePlugin.split('@')[0];
   parts.push(
     `{ ${shq(cfg.nodeBin)} -e ${shq(FORGET_FAILURES_JS)} "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/mcp-needs-auth-cache.json" ${shq(`plugin:${plugin}:`)} || true; } &&`,
   );
-  const env = ['exec', 'env'];
+  // Its own scope: a memory cap per hand, and a cgroup of its own (a hand
+  // outlives the spawner's unit; the scope is collected when it exits).
+  const scope = cfg.handMemoryMax
+    ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=${shq(scopeUnit(req.tmuxSession))}`,
+      '-p', shq(`MemoryMax=${cfg.handMemoryMax}`), '-p', 'MemorySwapMax=0']
+    : [];
+  const env = ['exec', ...scope, 'env'];
   // CLAUDE_CODE_EFFORT_LEVEL outranks --effort (upstream, claude 2.1.286).
   if (req.effort) env.push('-u', 'CLAUDE_CODE_EFFORT_LEVEL');
   env.push(`MCPL_BRIDGE_CONFIG=${shq(req.bridgeConfig)}`);
@@ -67,6 +80,8 @@ export function buildCommand(cfg: SpawnerConfig, req: LaunchRequest): string {
   const claude = [
     shq(cfg.claudeBin),
     '--dangerously-skip-permissions',
+    // Session-only plugin: no install that every Claude Code session of the user would load.
+    ...(cfg.bridgePluginDir ? [`--plugin-dir ${shq(cfg.bridgePluginDir)}`] : []),
     `--dangerously-load-development-channels ${shq(`plugin:${cfg.bridgePlugin}`)}`,
     // --resume reuses the id (no --fork-session): one hand, one transcript.
     req.resume ? `--resume ${shq(req.sessionId)}` : `--session-id ${shq(req.sessionId)}`,
@@ -80,8 +95,8 @@ export function buildCommand(cfg: SpawnerConfig, req: LaunchRequest): string {
 }
 
 /** `Name: value` lines from the configured templates. */
-export function renderHeaders(templates: Record<string, string>, req: Pick<LaunchRequest, 'personaName' | 'spawnedBy' | 'streamName' | 'topic'>): string[] {
-  const vars: Record<string, string> = { hand: req.personaName, spawnedBy: req.spawnedBy, stream: req.streamName, topic: req.topic };
+export function renderHeaders(templates: Record<string, string>, req: Pick<LaunchRequest, 'personaName' | 'spawnedBy' | 'roomName' | 'roomId'>): string[] {
+  const vars: Record<string, string> = { hand: req.personaName, spawnedBy: req.spawnedBy, room: req.roomName, roomId: req.roomId };
   return Object.entries(templates).map(([name, tpl]) => {
     if (!/^[A-Za-z0-9-]+$/.test(name)) throw new Error(`bad header name in attributionHeaders: ${JSON.stringify(name)}`);
     return `${name}: ${headerSafe(tpl.replace(/\{(\w+)\}/g, (m, k: string) => vars[k] ?? m))}`;
@@ -98,13 +113,17 @@ const API_KEY_RE = /Do you want to use this API key\?/i;
 const BYPASS_RE = /Bypass Permissions mode/i;
 const TRUST_RE = /Do you trust the files in this folder|Is this a project you created or one you trust/i;
 const READY_RE = /bypass permissions on|\? for shortcuts/i;
+// First interactive run of a config dir: the theme picker, then the security
+// notes. Neither is a consent (the bypass-permissions one is, and stays a person's).
+const ONBOARDING_RE = /To change this later, run \/theme|Choose the text style|Security notes:[\s\S]*Press Enter to continue/i;
 const OPTION_RE = /^\s*(?:❯\s*)?(\d+)\.\s+(.*\S)\s*$/;
 
-export type StartupScreen = 'dev-channels' | 'api-key' | 'bypass-consent' | 'trust' | 'ready' | 'unknown';
+export type StartupScreen = 'dev-channels' | 'api-key' | 'bypass-consent' | 'trust' | 'onboarding' | 'ready' | 'unknown';
 
 export function classifyStartup(pane: string): StartupScreen {
   if (BYPASS_RE.test(pane) && /Yes, I accept/i.test(pane)) return 'bypass-consent';
   if (TRUST_RE.test(pane)) return 'trust';
+  if (ONBOARDING_RE.test(pane)) return 'onboarding';
   if (API_KEY_RE.test(pane)) return 'api-key';
   if (DEV_CHANNELS_RE.test(pane)) return 'dev-channels';
   if (READY_RE.test(pane)) return 'ready';
@@ -183,7 +202,7 @@ export class ClaudeLauncher {
       const pane = await this.tmux.capturePane(session).catch(() => '');
       switch (classifyStartup(pane)) {
         case 'bypass-consent':
-          throw new Error('Claude Code wants its one-time "Bypass Permissions mode" consent — a person must run `claude --dangerously-skip-permissions` once as the agents user and accept');
+          throw new Error('Claude Code wants its one-time "Bypass Permissions mode" consent — a person must run `claude --dangerously-skip-permissions` once as the agents user (with the hands\' CLAUDE_CONFIG_DIR) and accept');
         case 'trust':
           throw new Error(`Claude Code asks whether to trust ${workDir} — a person must run \`claude\` there once as the agents user and accept`);
         case 'api-key': {
@@ -194,6 +213,9 @@ export class ClaudeLauncher {
         }
         case 'dev-channels':
           await press('dev-channels', 'Enter');
+          break;
+        case 'onboarding':
+          await press('onboarding', 'Enter');
           break;
         case 'ready':
           return {};

@@ -2,7 +2,7 @@ import { listActivity, listHome, listIdentity, listTable, listText } from './lis
 import { formatWorkdirSize, workdirSizes } from './workdir-size.js';
 import { PREPARE_HANDDIR_JS } from './directory-owner.js';
 /**
- * SpawnerActions — the core. The Zulip control surface builds an Invocation
+ * SpawnerActions — the core. The Matrix control surface builds an Invocation
  * and calls run(); the returned result is the reply.
  *
  * All mutating work (commands, reaper and watcher sweeps) is serialized through
@@ -18,8 +18,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { prepareWorkDir } from './workdir.js';
 import { ProcessLivenessError, deletionPaths, handStopped, type CheckedDeletionPath, type DeletionPath } from './delete-hand.js';
-import { handIdentityName, handName, isHandTarget, modelDisplayName } from './names.js';
-import { isAllowed, type GroupCheck, type Invoker, type Where } from './auth.js';
+import { handIdentityName, handLocalpart, handName, isHandTarget, matrixDisplayName, modelDisplayName } from './names.js';
+import { isAllowed, type Invoker, type Where } from './auth.js';
+import type { DeviceCreds } from './matrix.js';
 import {
   EFFORT_DEFAULT,
   PEEK_DEFAULT_LINES,
@@ -41,7 +42,7 @@ import { LiveModelSwitcher } from './model-switch.js';
 import { DialogChangedError, injectAnswer, parseAnswerSpec, PartialAnswerError, sameDialog, type PaneDialog } from './question.js';
 import type { BotEntry, Registry } from './registry.js';
 import type { Tmux } from './tmux.js';
-import { answeredFromZulip, HandPaneError, type TranscriptWatcher } from './transcript-watch.js';
+import { answeredFromChat, HandPaneError, type TranscriptWatcher } from './transcript-watch.js';
 
 const log = (msg: string) => console.log(`${new Date().toISOString()} [actions] ${msg}`);
 
@@ -52,15 +53,15 @@ const KEY_NAMES: Record<string, string> = {
   'ctrl-c': 'C-c', '^c': 'C-c', 'ctrl-u': 'C-u', '^u': 'C-u', 'ctrl-d': 'C-d', '^d': 'C-d',
 };
 
-/** Peek output must fit one Zulip message with its header and fences. */
+/** Peek output must fit one Matrix message with its header and fences. */
 const PEEK_INLINE_BUDGET = 8500;
 
 export interface Invocation {
   cmd: Command;
   /** The message body with leading mentions stripped (for the answer shortcut). */
   body: string;
-  /** Zulip id of the message the command came in. Ids rise in the order the
-   *  server took messages in, so this places it before or after our own posts. */
+  /** Server time (origin_server_ts, ms) of the message the command came in.
+   *  Our own posts carry the same clock, so this places it before or after them. */
   messageId?: number;
   where: Where;
   invoker: Invoker;
@@ -81,7 +82,6 @@ export interface ActionDeps {
   launcher: ClaudeLauncher;
   notifier: Notifier;
   watcher: TranscriptWatcher;
-  groupCheck: GroupCheck;
   realm: string;
   modelSwitcher?: LiveModelSwitcher;
   codexBoundary?: (entry: BotEntry) => Promise<number>;
@@ -103,7 +103,7 @@ function formatDuration(seconds: number): string {
   return `${Math.floor(seconds / 3600)}h${Math.round((seconds % 3600) / 60)}m`;
 }
 
-const home = (e: Pick<BotEntry, 'streamName' | 'topic'>) => `#${e.streamName} > ${e.topic}`;
+const home = (e: Pick<BotEntry, 'roomName' | 'roomId'>) => listHome(e);
 
 export class SpawnerActions {
   private legacyDeletes = new Map<string, { token: string; signature: string; expires: number }>();
@@ -128,7 +128,7 @@ export class SpawnerActions {
       log(`denied spawned hand ${inv.invoker.name} (${inv.invoker.userId})`);
       return { content: 'Spawned hands cannot drive the spawner.' };
     }
-    const auth = await isAllowed(inv.invoker, inv.where, this.d.config, this.d.groupCheck);
+    const auth = await isAllowed(inv.invoker, inv.where, this.d.config);
     if (!auth.ok) {
       log(`denied ${inv.invoker.name} (${inv.invoker.userId}): ${auth.reason}`);
       return { content: `Not authorized: ${auth.reason}` };
@@ -169,31 +169,31 @@ export class SpawnerActions {
   }
 
   /**
-   * Zulip has no reply-to, so the stand-in for upstream's "reply to the
-   * question post": in a topic where exactly one hand is blocked on a dialog,
+   * The stand-in for upstream's "reply to the question post": in a room
+   * where exactly one hand is blocked on a dialog,
    * a bare `@spawner 2` / `yes` / `esc` / `text: …` answers it. Resolved here,
    * inside the serialized step, against the current pending state.
    */
   private resolveShortcut(inv: Invocation): Command {
-    if (inv.cmd.kind !== 'help' || !inv.cmd.unknownVerb || inv.where.kind !== 'stream') return inv.cmd;
-    const { streamId, topic } = inv.where;
+    if (inv.cmd.kind !== 'help' || !inv.cmd.unknownVerb || inv.where.kind !== 'room') return inv.cmd;
+    const { roomId } = inv.where;
     const blocked = this.d.registry
       .alive()
-      .filter((e) => (e.pendingQuestion || e.pendingModelMenu) && e.streamId === streamId && e.topic.toLowerCase() === topic.toLowerCase());
+      .filter((e) => (e.pendingQuestion || e.pendingModelMenu) && e.roomId === roomId);
     return blocked.length === 1 ? buildAnswerCommand(this.d.registry.commandTarget(blocked[0]), inv.body) : inv.cmd;
   }
 
   /** `show`: post what a hand's screen is asking now — a permission request in
    *  full. Reading is all it does to the hand, so it is open to every allowed
-   *  caller, like `rescan`. Without a target: the hand blocked in this topic. */
+   *  caller, like `rescan`. Without a target: the hand blocked in this room. */
   private async show(inv: Invocation, target?: string): Promise<string> {
     let entry: BotEntry | undefined;
     if (target === undefined) {
       const where = inv.where;
-      const here = where.kind === 'stream'
-        ? this.d.registry.alive().filter((e) => e.pendingQuestion && e.streamId === where.streamId && e.topic.toLowerCase() === where.topic.toLowerCase())
+      const here = where.kind === 'room'
+        ? this.d.registry.alive().filter((e) => e.pendingQuestion && e.roomId === where.roomId)
         : [];
-      if (here.length !== 1) return 'show needs a hand — `show <name>` (in a topic where exactly one hand is blocked on a dialog, `show` alone is enough).';
+      if (here.length !== 1) return 'show needs a hand — `show <name>` (in a room where exactly one hand is blocked on a dialog, `show` alone is enough).';
       entry = here[0];
     } else {
       entry = this.d.registry.findAlive(target);
@@ -220,15 +220,15 @@ export class SpawnerActions {
     const how = now.q.requiresTerminal ? ' (it takes no answer from here — the post says why)'
       : entry.pendingQuestion?.abridged ? ` (its first and last rows; \`show ${target}\` posts all of it)`
       : ' — answer that post';
-    return ` What its screen shows now is posted in its home topic${how}.`;
+    return ` What its screen shows now is posted in its home room${how}.`;
   }
 
   // ── spawn ──
 
   private async spawn(inv: Invocation, cmd: Command & { kind: 'spawn' }): Promise<string> {
     const where = inv.where;
-    if (where.kind !== 'stream') {
-      return 'Spawn from the stream and topic that should be the hand\'s home — not from a DM.';
+    if (where.kind !== 'room') {
+      return 'Spawn from the room that should be the hand\'s home — not from a direct chat.';
     }
     const { config: cfg, registry, tmux } = this.d;
     const active = registry.occupied().length;
@@ -250,7 +250,7 @@ export class SpawnerActions {
         ...(engine === 'codex' ? [] : [`Claude-Code-${slug}-${suffix}`]),
         `[${engine === 'codex' ? 'cx' : 'cc'}-${slug}] ${suffix}`,
       ].map(handIdentityName);
-      const exact = new Set(registry.all().filter(e => e.status !== 'provisioning' && e.botUserId > 0 &&
+      const exact = new Set(registry.all().filter(e => e.status !== 'provisioning' && e.botUserId !== '' &&
         exactNames.includes(handIdentityName(e.personaName))).map(e => e.tmuxSession));
       if (exact.size > 1) return ambiguous;
       if (exact.size === 1) prior = registry.currentHands().find(e => exact.has(e.tmuxSession));
@@ -278,7 +278,7 @@ export class SpawnerActions {
       return `tmux session \`${shortName}\` already exists outside my registry — pick another name or clean it up.`;
     }
 
-    const rehome = prior && (prior.streamId !== where.streamId || prior.topic !== where.topic);
+    const rehome = prior && prior.roomId !== where.roomId;
     // Legacy entries may store a raw short name (`fable-5-2`): reviving onto
     // its resolved id is a repair, not a model change.
     const modelChange = prior && resolveModel(prior.model) !== cmd.model;
@@ -319,13 +319,11 @@ export class SpawnerActions {
       ...(prior?.friendlyName !== undefined ? { friendlyName: prior.friendlyName } : {}),
       ...(prior?.nameAliases ? { nameAliases: [...prior.nameAliases] } : {}),
       personaName,
-      botUserId: 0,
-      botEmail: '',
+      botUserId: '',
       botCreatedBySpawner: prior?.botCreatedBySpawner,
       tmuxSession: shortName,
-      streamName: prior?.streamName ?? where.streamName,
-      streamId: prior?.streamId ?? where.streamId,
-      topic: prior?.topic ?? where.topic,
+      roomName: prior?.roomName ?? where.roomName,
+      roomId: prior?.roomId ?? where.roomId,
       handDir: paths.dir,
       handDirReady: false,
       workDir,
@@ -346,21 +344,22 @@ export class SpawnerActions {
     registry.add(entry);
 
     // Destination is staged: failed revivals must still resolve at the old home.
-    const destination = { streamName: where.streamName, streamId: where.streamId, topic: where.topic };
+    const destination = { roomName: where.roomName, roomId: where.roomId };
+    const displayName = matrixDisplayName({ personaName, suffix: entry.suffix, friendlyName: entry.friendlyName, engine, model: cmd.model });
     const savedFiles = new Map<string, Buffer | undefined>();
     let filesTouched = false;
     let launchSucceeded = false;
     let codexCatchupThrough = prior?.codexCatchupThrough;
     let launched = false;
     try {
-      const { bot, created } = await this.d.provisioner.ensure(personaName, shortName, !prior?.botUserId);
+      const { bot, created } = await this.d.provisioner.ensure(displayName, handLocalpart(shortName, cfg.handPrefix));
       registry.update(entry, {
-        botUserId: bot.userId, botEmail: bot.email,
+        botUserId: bot.userId,
         botCreatedBySpawner: created || (prior?.botUserId === bot.userId && prior.botCreatedBySpawner === true),
         ...(!prior?.botUserId && created ? { spawnedBy: { userId: inv.invoker.userId, username: inv.invoker.name } } : {}),
       });
-      if (!created && !prior) log(`${personaName}: reusing an existing bot ${bot.email} with no registry history`);
-      await this.d.provisioner.subscribe(bot.userId, where.streamName);
+      if (!created && !prior) log(`${personaName}: reusing an existing Matrix user ${bot.userId} with no registry history`);
+      await this.d.provisioner.subscribe(bot.userId, where.roomId);
       if (workDir) {
         // A failed retry may not have reached preparation. Recover only this
         // hand's same-path attestation; prepareWorkDir rechecks its identity.
@@ -393,7 +392,7 @@ export class SpawnerActions {
         }
       }
 
-      const seedCtx = { personaName, streamName: where.streamName, topic: where.topic, realm: this.d.realm };
+      const seedCtx = { personaName: displayName, userId: bot.userId, roomName: where.roomName, roomId: where.roomId, realm: this.d.realm };
       let seed = canResume
         ? buildResumePrompt({ ...seedCtx, awaySince: prior?.endReason ? `(${prior.endReason})` : undefined })
         : buildSeedPrompt(seedCtx);
@@ -405,7 +404,7 @@ export class SpawnerActions {
         seed = buildCodexPrompt(seedCtx, boundary, canResume);
       }
       if (prior) {
-        for (const path of [paths.filters, paths.bridgeConfig, paths.seed]) {
+        for (const path of [paths.matrixConfig, paths.bridgeConfig, paths.seed]) {
           savedFiles.set(path, await this.d.host.exists(path) ? await this.d.host.readFrom(path, 0) : undefined);
         }
       }
@@ -415,7 +414,17 @@ export class SpawnerActions {
       const { stdout: handDirCreated } = await this.d.host.exec(cfg.nodeBin, ['-e',
         PREPARE_HANDDIR_JS,
         paths.dir, JSON.stringify(prior?.handDirReady ? prior.handDirIdentity ?? null : null)]);
-      await writeHandFiles(this.d.host, cfg, shortName, where.streamName, this.d.provisioner.credsFor(bot), seed, prior?.handDir, workDir);
+      // The device whose keys are in this hand directory's store, if it has one.
+      let recorded: DeviceCreds | undefined;
+      if (await this.d.host.exists(paths.matrixConfig)) {
+        try {
+          recorded = JSON.parse((await this.d.host.readFrom(paths.matrixConfig, 0)).toString('utf8')) as DeviceCreds;
+        } catch {
+          recorded = undefined;
+        }
+      }
+      const creds = await this.d.provisioner.credentials(bot.userId, recorded, displayName);
+      await writeHandFiles(this.d.host, cfg, shortName, where.roomId, creds, seed, prior?.handDir);
 
       const handDirIdentity = handDirCreated.trim() ? JSON.parse(handDirCreated) ?? undefined : undefined;
       registry.update(entry, { handDirReady: Boolean(handDirIdentity), handDirIdentity });
@@ -434,8 +443,8 @@ export class SpawnerActions {
         bridgeConfig: paths.bridgeConfig,
         seedFile: paths.seed,
         spawnedBy: inv.invoker.name,
-        streamName: where.streamName,
-        topic: where.topic,
+        roomName: where.roomName,
+        roomId: where.roomId,
       });
       launchSucceeded = true;
       registry.update(entry, { codexCatchupThrough, ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}), ...destination, status: 'alive', transcriptOffset: startOffset, lastActivity: new Date().toISOString() });
@@ -452,10 +461,10 @@ export class SpawnerActions {
       const label = modelLabel(entry);
       const note = (result.warning ? `\n⚠️ ${result.warning}` : '') + modelWarning;
       if (canResume) {
-        return `Revived **${entry.personaName}** (${label}) in tmux \`${shortName}\` — same identity **and** same conversation; it is catching up on ${home(entry)}.${note}`;
+        return `Revived **${entry.personaName}** (${entry.botUserId}, ${label}) in tmux \`${shortName}\` — same identity **and** same conversation; it is catching up on ${home(entry)}.${note}`;
       }
-      const amnesia = lostContext ? `\n⚠️ Its previous conversation is unavailable, so it starts fresh — same Zulip identity, no memory of before.` : '';
-      return `Spawned @**${entry.personaName}** (${label}) in tmux \`${shortName}\`, home ${home(entry)} — it should introduce itself shortly.${amnesia}${note}`;
+      const amnesia = lostContext ? `\n⚠️ Its previous conversation is unavailable, so it starts fresh — same Matrix identity, no memory of before.` : '';
+      return `Spawned **${entry.personaName}** as ${entry.botUserId} (${label}) in tmux \`${shortName}\`, home ${home(entry)} — it should introduce itself shortly.${amnesia}${note}`;
     } catch (err) {
       console.error(err);
       let rollbackWarning = '';
@@ -472,7 +481,7 @@ export class SpawnerActions {
       }
       const message = engine === 'codex' ? (/^Codex (needs login|startup timed out|exited during startup)/.test((err as Error).message) ? (err as Error).message : 'Codex launch failed; ask an operator to inspect the logs.') : (err as Error).message;
       log(`spawn of ${personaName} failed: ${message}`);
-      const kept = entry.botUserId ? ` Its Zulip bot (${entry.botEmail}) is kept, so a retry reuses it.` : '';
+      const kept = entry.botUserId ? ` Its Matrix user (${entry.botUserId}) is kept, so a retry reuses it.` : '';
       if (launched) {
         try {
           await tmux.killSession(shortName);
@@ -510,11 +519,11 @@ export class SpawnerActions {
 
   private ownerDescription(): string {
     const owner = this.d.config.ownerUserId;
-    return owner == null ? 'the owner (not configured)' : `the owner (user ${owner})`;
+    return owner == null ? 'the owner (not configured)' : `the owner (${owner})`;
   }
 
   private ownerRefusal(entry: BotEntry): string {
-    return `Only this hand's creator (user ${entry.spawnedBy?.userId ?? 'unknown'}) or ${this.ownerDescription()} may rename it, rehome or change its model, send raw keys, or answer permission prompts when creatorOnlyControls is enabled.`;
+    return `Only this hand's creator (${entry.spawnedBy?.userId ?? 'unknown'}) or ${this.ownerDescription()} may rename it, rehome or change its model, send raw keys, or answer permission prompts when creatorOnlyControls is enabled.`;
   }
 
   private async rename(inv: Invocation, target: string, friendly: string): Promise<string> {
@@ -525,7 +534,7 @@ export class SpawnerActions {
     const entry = matches[0];
     if (!this.canControl(inv, entry)) return this.ownerRefusal(entry);
     if (entry.status === 'provisioning') return 'Cannot rename a hand while it is provisioning — try again after startup.';
-    if (!entry.botUserId) return 'Cannot rename a hand without a provisioned Zulip bot.';
+    if (!entry.botUserId) return 'Cannot rename a hand without a provisioned Matrix user.';
     let fullName: string;
     try {
       // Keep the existing label (including effort); only the friendly part changes.
@@ -533,23 +542,23 @@ export class SpawnerActions {
       fullName = entry.personaName.startsWith('[')
         ? entry.personaName.replace(/^(\[[^\]]+\] ).+$/, `$1${friendly}`)
         : modelDisplayName({ ...entry, friendlyName: friendly }, entry.model);
-      if (fullName.length > 49) return 'Hand name too long — Zulip persona must be at most 49 characters.';
+      if (fullName.length > 49) return 'Hand name too long — Matrix persona must be at most 49 characters.';
     } catch (err) {
       if ((err as Error).message === 'bad hand effort') return `Stored effort \`${entry.effort}\` is not recognized — correct it before renaming; nothing was changed.`;
-      return 'Invalid hand name — use 1-24 chars of [A-Za-z0-9-]; Zulip persona must be at most 49 characters.';
+      return 'Invalid hand name — use 1-24 chars of [A-Za-z0-9-]; Matrix persona must be at most 49 characters.';
     }
     const oldName = entry.personaName;
     const oldFriendly = entry.friendlyName ?? oldName.match(/^\[[^\]]+\] (.+)$/)?.[1] ?? entry.suffix;
     const aliases = [...new Set([...(entry.nameAliases ?? []), entry.suffix, oldFriendly, oldName])];
     if (registry.nameCollision({ ...entry, personaName: fullName, friendlyName: friendly, nameAliases: aliases })) return `Name collision: the resulting names for \`${friendly}\` overlap another hand's names or aliases.`;
     try {
-      await this.d.provisioner.rename(entry.botUserId, fullName);
+      await this.d.provisioner.rename(entry.botUserId, matrixDisplayName({ ...entry, personaName: fullName, friendlyName: friendly }));
     } catch (err) {
       log(`rename ${entry.tmuxSession}: ${(err as Error).message}`);
-      return 'Could not rename the Zulip bot; registry name and aliases unchanged. Try again.';
+      return 'Could not rename the Matrix user; registry name and aliases unchanged. Try again.';
     }
     registry.update(entry, { personaName: fullName, friendlyName: friendly, nameAliases: aliases, nameScheme: entry.nameScheme ?? 'bracket-v1' });
-    return `Renamed **${oldName}** to **${fullName}**. Old names remain aliases; same bot, session, workdir and conversation.`;
+    return `Renamed **${oldName}** to **${fullName}**. Old names remain aliases; same Matrix user, session, workdir and conversation.`;
   }
 
   /** Model truth is committed before the cosmetic rename. A PATCH failure must
@@ -557,7 +566,7 @@ export class SpawnerActions {
   private async renameModel(entry: BotEntry): Promise<string> {
     try {
       const fullName = modelDisplayName(entry, entry.model);
-      await this.d.provisioner.rename(entry.botUserId, fullName);
+      await this.d.provisioner.rename(entry.botUserId, matrixDisplayName({ ...entry, personaName: fullName }));
       this.d.registry.update(entry, {
         nameAliases: [...new Set([...(entry.nameAliases ?? []), entry.personaName])],
         personaName: fullName, nameScheme: entry.nameScheme ?? 'bracket-v1',
@@ -565,7 +574,7 @@ export class SpawnerActions {
       return '';
     } catch (err) {
       log(`rename ${entry.tmuxSession}: ${(err as Error).message}`);
-      return '\n⚠️ Model/effort confirmed, but the bot display-name update failed; its email and session are unchanged.';
+      return '\n⚠️ Model/effort confirmed, but the Matrix display-name update failed; its user id and session are unchanged.';
     }
   }
 
@@ -639,7 +648,7 @@ export class SpawnerActions {
     return `${alive.length}/${this.d.config.maxSessions} hands:\n` + listTable(false, rows);
   }
 
-  private async listStopped(bySize = false, creator?: number | 'unknown'): Promise<string> {
+  private async listStopped(bySize = false, creator?: string | 'unknown'): Promise<string> {
     const stopped: BotEntry[] = [];
     const failures: string[] = [];
     for (const entry of this.d.registry.currentHands()) {
@@ -679,7 +688,7 @@ export class SpawnerActions {
     }
     if (!forceLegacy && !this.owns(inv, entry)) {
       if (!entry.spawnedBy && cfg.ownerUserId == null) return 'Cannot delete this hand: creator unknown and no ownerUserId configured; nothing was changed.';
-      return `Only this hand's creator (user ${entry.spawnedBy?.userId ?? 'unknown'}) or ${this.ownerDescription()} may delete it, regardless of creatorOnlyControls.`;
+      return `Only this hand's creator (${entry.spawnedBy?.userId ?? 'unknown'}) or ${this.ownerDescription()} may delete it, regardless of creatorOnlyControls.`;
     }
     const history = registry.all().filter(e => e.tmuxSession === entry.tmuxSession);
     if (forceLegacy && history.some(e => e.handDirIdentity || e.workDirIdentity)) return 'force-legacy is only for pre-attestation hands; use ordinary delete.';
@@ -698,7 +707,7 @@ export class SpawnerActions {
     const rawPreview = [
       ...plan.map(p => `* ${p.kind}: ${JSON.stringify(p.path)}`),
       ...history.filter(e => !e.workDir).map(() => `* workDir: ${JSON.stringify(cfg.projectDir)} (kept: legacy shared projectDir)`),
-      `* Bot ids: ${[...new Set(history.map(e => e.botUserId))].join(', ')}`,
+      `* Matrix users: ${[...new Set(history.map(e => e.botUserId))].join(', ')}`,
     ].join('\n');
     if (forceLegacy && plan.some(p => !entry.tmuxSession || /[\/]/.test(entry.tmuxSession) ||
       p.path !== resolve(p.root, entry.tmuxSession))) {
@@ -733,7 +742,7 @@ ${rawPreview}`;
       if (checked.error) return `Cannot delete: ${checked.error}; nothing was changed.
 ${rawPreview}`;
       if (!(await handStopped(host, tmux, cfg, history))) return 'Cannot delete: hand must be STOPPED (no live tmux session or running process); nothing was changed.';
-      const bots = [...new Set(history.filter(e => (forceLegacy || e.botCreatedBySpawner === true) && Number.isSafeInteger(e.botUserId) && e.botUserId > 0).map(e => e.botUserId))];
+      const bots = [...new Set(history.filter(e => (forceLegacy || e.botCreatedBySpawner === true) && e.botUserId !== '').map(e => e.botUserId))];
       // Never deactivate an identity referenced by another hand.
       if (registry.all().some(e => e.tmuxSession !== entry.tmuxSession && bots.includes(e.botUserId))) {
         return `Cannot delete: a bot is shared with another hand; nothing was changed.
@@ -743,13 +752,13 @@ ${rawPreview}`;
         `* Registry: all ${history.length} entry/entries for tmux \`${entry.tmuxSession}\`.`,
         ...paths.map(p => `* ${p.kind}: ${JSON.stringify(p.path)}${p.exists ? p.kept ? ' (kept: not created by this hand)' : p.recursive ? ' (remove directory and contents)' : ' (remove empty directory only)' : ' (already absent; nothing to remove)'}.`),
         ...(!history.every(e => e.workDir) ? [`* workDir: ${JSON.stringify(cfg.projectDir)} (not recorded; legacy projectDir is kept).`] : []),
-        bots.length ? `* Bot deactivation: ${bots.map(id => `user ${id}`).join(', ')} (${forceLegacy ? 'explicit legacy override' : 'recorded as spawner-created'}).` : '* Bot deactivation: none (no recorded spawner-created bot; existing bot kept).',
+        bots.length ? `* Matrix user retired (leaves its rooms, every device logged out): ${bots.join(', ')} (${forceLegacy ? 'explicit legacy override' : 'recorded as spawner-created'}).` : '* Matrix user retirement: none (no recorded spawner-created user; existing user kept).',
       ].join('\n');
       const preview = previewFor(checked.paths!);
       if (forceLegacy) {
         const key = `${inv.invoker.userId}:${entry.tmuxSession}`;
         const signature = JSON.stringify([history, [...new Set(references)].sort(),
-          [...new Set(registry.all().filter(e => e.tmuxSession !== entry.tmuxSession).map(e => e.botUserId))].sort((a, b) => a - b),
+          [...new Set(registry.all().filter(e => e.tmuxSession !== entry.tmuxSession).map(e => e.botUserId))].sort(),
           cfg.projectDir, cfg.handsDir, cfg.workRoot, admins, checked.paths, bots]);
         const pending = this.legacyDeletes.get(key);
         this.legacyDeletes.delete(key);
@@ -775,13 +784,13 @@ Nothing changed. Confirm within 5 minutes with \`delete ${registry.commandTarget
       for (const botId of bots) {
         try {
           await this.d.provisioner.deactivate(botId);
-          log(`delete ${entry.tmuxSession}: deactivated bot ${botId}`);
+          log(`delete ${entry.tmuxSession}: retired Matrix user ${botId}`);
         } catch {
-          log(`delete ${entry.tmuxSession}: bot ${botId} deactivation failed; continuing local cleanup`);
-          warnings.push(`⚠️ Bot ${botId} deactivation failed; local cleanup still completed. Ask the owner to deactivate it manually.`);
+          log(`delete ${entry.tmuxSession}: retiring Matrix user ${botId} failed; continuing local cleanup`);
+          warnings.push(`⚠️ Retiring ${botId} failed; local cleanup still completed. Ask an operator to log its devices out.`);
         }
       }
-      if (!bots.length) log(`delete ${entry.tmuxSession}: kept bot (no recorded creation provenance)`);
+      if (!bots.length) log(`delete ${entry.tmuxSession}: kept Matrix user (no recorded creation provenance)`);
       const count = registry.removeHand(entry.tmuxSession);
       log(`delete ${entry.tmuxSession}: removed ${count} registry entries`);
       return `Deleted **${entry.personaName}**.\n${previewFor(cleanup.paths!)}${warnings.length ? '\n' + warnings.join('\n') : ''}`;
@@ -867,7 +876,7 @@ Nothing changed. Confirm within 5 minutes with \`delete ${registry.commandTarget
         await this.reshow(entry, undefined, true);
     }
     // An answer is for a dialog its sender was shown. One sent before the
-    // current dialog's post was in the topic was written looking at an earlier
+    // current dialog's post was in the room was written looking at an earlier
     // one (it waited behind a sweep, or behind an answer whose refusal posted
     // the new state): it is not passed on to a dialog nobody had seen. That
     // holds whatever the dialog now open is — a question that took a
@@ -876,14 +885,14 @@ Nothing changed. Confirm within 5 minutes with \`delete ${registry.commandTarget
     if (inv.messageId !== undefined && Number.isFinite(through) && inv.messageId < through) {
       const what = pending.questions[0]?.kind === 'permission' ? 'request' : 'question';
       return `That answer was sent before **${entry.personaName}**'s current ${what} was posted, so it was for an earlier one — no keys sent. ` +
-        `The ${what} to answer is the last one posted in its home topic.`;
+        `The ${what} to answer is the last one posted in its home room.`;
     }
     // One post, one answer. A second answer to a post that had one would go to
     // whatever is on screen by then: the same prompt if the key did not take —
     // or the next request, should it read the same.
-    if (answeredFromZulip(pending)) {
+    if (answeredFromChat(pending)) {
       const which = pending.answeredWith && !pending.answeredWith.startsWith('keys ') ? ` (**${pending.answeredWith}**)` : '';
-      return `**${entry.personaName}**'s request already had an answer from Zulip${which} — no keys sent.${await this.reshow(entry, undefined, true)}`;
+      return `**${entry.personaName}**'s request already had an answer from Matrix${which} — no keys sent.${await this.reshow(entry, undefined, true)}`;
     }
     const parsed = parseAnswerSpec(spec, pending.questions[0]);
     if (parsed.kind === 'error') return `Can't parse that answer: ${parsed.error}`;
@@ -891,7 +900,7 @@ Nothing changed. Confirm within 5 minutes with \`delete ${registry.commandTarget
     // what an approval would approve. Dismissing it needs no more than that.
     if (pending.abridged && parsed.kind !== 'esc') {
       const target = this.d.registry.commandTarget(entry);
-      return `**${entry.personaName}**'s request was too long to post unasked, so only its first and last rows are in the topic — no keys sent. ` +
+      return `**${entry.personaName}**'s request was too long to post unasked, so only its first and last rows are in the room — no keys sent. ` +
         `\`show ${target}\` posts all of it; answer after that (\`answer ${target} esc\` dismisses it as it is).`;
     }
     let warning: string | undefined;
@@ -1011,17 +1020,17 @@ Nothing changed. Confirm within 5 minutes with \`delete ${registry.commandTarget
   }
 
   /** A hand's own public activity, observed on the spawner's event queue. */
-  noteActivity(botUserId: number, kind: 'message', timestamp: number): void;
-  noteActivity(botUserId: number, kind: 'reaction'): void;
-  noteActivity(botUserId: number, kind: 'message' | 'reaction', timestamp?: number): void {
+  noteActivity(botUserId: string, kind: 'message', timestamp: number): void;
+  noteActivity(botUserId: string, kind: 'reaction'): void;
+  noteActivity(botUserId: string, kind: 'message' | 'reaction', timestamp?: number): void {
     const entry = this.d.registry.byBotUserId(botUserId);
     if (!entry) return;
     let activityAt: number;
     if (kind === 'message') {
-      // Zulip timestamps have second precision. Floor spawn time so a real
-      // startup post in that same second counts (sub-second order is unknown).
+      // Server time in ms (origin_server_ts). Spawn time is floored to the
+      // second so a startup post in that same second counts despite clock skew.
       // Older launches' delayed posts must neither prove startup nor renew idle.
-      const messageAt = timestamp === undefined ? undefined : timestamp * 1000;
+      const messageAt = timestamp;
       if (!isPlausibleMessageTime(messageAt) || messageAt < Math.floor(Date.parse(entry.spawnedAt) / 1000) * 1000) return;
       activityAt = messageAt;
     } else {
@@ -1039,7 +1048,7 @@ Nothing changed. Confirm within 5 minutes with \`delete ${registry.commandTarget
   }
 
   /** Is this user id one of our hands (any status)? */
-  isHand(userId: number): boolean {
+  isHand(userId: string): boolean {
     return this.d.registry.all().some((e) => e.botUserId === userId);
   }
 

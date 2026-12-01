@@ -2,14 +2,14 @@
  * Reaper (ported from cc-spawner) — periodic sweep over alive hands plus the
  * startup reconcile.
  *
- * Activity = PUBLIC Zulip traffic only (the hand's posts/reactions). Internal
+ * Activity = PUBLIC Matrix traffic only (the hand's messages). Internal
  * work does not count: a hand that never posts for `inactivityMs` is reaped
- * even if busy. Before reaping, Zulip itself is asked for the hand's newest
+ * even if busy. Before reaping, Matrix itself is asked for the hand's newest
  * message, so an outage of the spawner's event queue never reaps an active
  * hand. Reaping keeps the identity: the bot, its files and its transcript stay.
  *
  * Also warns once when a hand has said nothing at all since launch — the sign
- * of a hand that never connected to Zulip.
+ * of a hand that never connected to Matrix.
  */
 import type { SpawnerConfig } from './config.js';
 import { isPlausibleMessageTime } from './activity-time.js';
@@ -20,7 +20,7 @@ import type { Tmux } from './tmux.js';
 const log = (msg: string) => console.log(`${new Date().toISOString()} [reaper] ${msg}`);
 
 /** Epoch ms of the newest message a hand's bot sent, anywhere, or undefined. */
-export type LastPostLookup = (entry: Pick<BotEntry, 'botUserId' | 'botEmail'>) => Promise<number | undefined>;
+export type LastPostLookup = (entry: Pick<BotEntry, 'botUserId'>) => Promise<number | undefined>;
 
 export const SILENCE_WARN_MS = 10 * 60_000;
 
@@ -39,7 +39,7 @@ export class Reaper {
     private readonly lastPost: LastPostLookup,
   ) {}
 
-  /** Startup: align the registry with tmux. Silent (no Zulip spam). */
+  /** Startup: align the registry with tmux. Silent (no Matrix spam). */
   async reconcile(): Promise<void> {
     for (const entry of this.registry.provisioning()) {
       // The daemon died mid-spawn. Whatever got started is not tracked: stop it.
@@ -77,7 +77,7 @@ export class Reaper {
       try {
         await this.check(entry);
       } catch (err) {
-        // tmux/sudo/Zulip trouble is not evidence of death or silence — retry next round.
+        // tmux/sudo/Matrix trouble is not evidence of death or silence — retry next round.
         log(`sweep error for ${entry.personaName}: ${(err as Error).message}`);
       }
     }
@@ -95,19 +95,19 @@ export class Reaper {
     if (!entry.firstPostAt && !entry.silenceWarned && sinceSpawn > SILENCE_WARN_MS) {
       // Lookup failure is uncertainty, not silence: sweep logs it and retries.
       const posted = await this.lastPost(entry);
-      // Match event intake: floor spawn to Zulip's seconds so same-second
-      // startup posts also count when recovered through the history fallback.
+      // Match event intake: floor spawn to the second so same-second startup
+      // posts also count when recovered through the history fallback.
       if (isPlausibleMessageTime(posted) && posted >= Math.floor(Date.parse(entry.spawnedAt) / 1000) * 1000) {
         this.registry.update(entry, { firstPostAt: new Date(posted).toISOString() });
       } else if (!entry.firstPostAt) { // An event may have arrived during the lookup.
         this.registry.update(entry, { silenceWarned: true });
-        await this.notifier.postHome(entry, `⚠️ **${entry.personaName}** has not posted anything in ${formatDuration(sinceSpawn)} since it started — it may not be connected to Zulip. \`peek ${this.registry.commandTarget(entry)}\` shows its terminal.`);
+        await this.notifier.postHome(entry, `⚠️ **${entry.personaName}** has not posted anything in ${formatDuration(sinceSpawn)} since it started — it may not be connected to Matrix. \`peek ${this.registry.commandTarget(entry)}\` shows its terminal.`);
       }
     }
 
     let last = Date.parse(entry.lastActivity) || 0;
     if (Date.now() - last <= this.config.inactivityMs) return;
-    // Our own view says idle; ask Zulip before acting on it.
+    // Our own view says idle; ask Matrix before acting on it.
     const posted = await this.lastPost(entry);
     if (isPlausibleMessageTime(posted) && posted > last) {
       last = posted;

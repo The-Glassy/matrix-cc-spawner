@@ -2,8 +2,8 @@ import { join, dirname } from 'node:path';
 import type { SpawnerConfig } from './config.js';
 import type { AgentHost } from './host.js';
 import type { Tmux } from './tmux.js';
-import { shq, type LaunchRequest } from './launcher.js';
-import { handPaths, renderBridgeConfig } from './handfiles.js';
+import { scopeUnit, shq, type LaunchRequest } from './launcher.js';
+import { handPaths, matrixEnv } from './handfiles.js';
 
 export const inferEngine = (model: string): 'codex' | 'claude' => /^gpt-/i.test(model) ? 'codex' : 'claude';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -12,16 +12,16 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * f7030a7e, Copyright 2026 antra-tess (MIT; see NOTICE). */
 export function codexArgs(cfg: SpawnerConfig, req: LaunchRequest): string[] {
   const p = handPaths(cfg.handsDir, req.tmuxSession, dirname(req.bridgeConfig));
-  const transport = (renderBridgeConfig(cfg, req.tmuxSession, req.streamName, p, req.workDir) as {
-    servers: { zulip: { transport: { command: string; args: string[]; env: Record<string, string> } } };
-  }).servers.zulip.transport;
-  const env = { ...transport.env, HOME: cfg.agentsHome, MCPL_ENABLED: 'false' };
+  // Plain MCP (Codex is no MCPL host): the same matrix-mcp, device and store
+  // as a Claude hand's, tools only; the spawner's wake queue delivers mentions.
+  const transport = { command: cfg.matrixMcpBin, args: ['serve'], env: matrixEnv(cfg, p) };
+  const env = { ...transport.env, HOME: cfg.agentsHome };
   const args = req.resume && req.sessionId ? ['resume'] : [];
   args.push('--dangerously-bypass-approvals-and-sandbox', `--model=${req.model}`);
   if (req.effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(req.effort)}`);
-  args.push('-c', `mcp_servers.zulip.command=${JSON.stringify(transport.command)}`,
-    '-c', `mcp_servers.zulip.args=${JSON.stringify(transport.args)}`,
-    '-c', `mcp_servers.zulip.env={${Object.entries(env).map(([k,v]) => `${k}=${JSON.stringify(v)}`).join(',')}}`);
+  args.push('-c', `mcp_servers.matrix.command=${JSON.stringify(transport.command)}`,
+    '-c', `mcp_servers.matrix.args=${JSON.stringify(transport.args)}`,
+    '-c', `mcp_servers.matrix.env={${Object.entries(env).map(([k,v]) => `${k}=${JSON.stringify(v)}`).join(',')}}`);
   args.push('--');
   if (req.resume && req.sessionId) args.push(req.sessionId);
   return args;
@@ -30,7 +30,10 @@ export function codexArgs(cfg: SpawnerConfig, req: LaunchRequest): string[] {
 export function codexCommand(cfg: SpawnerConfig, req: LaunchRequest): string {
   return [
     ...(cfg.agentsEnvFile ? [`set -a && . ${shq(cfg.agentsEnvFile)} && set +a &&`] : []),
-    `test -r ${shq(req.seedFile)} && exec env HOME=${shq(cfg.agentsHome)} CODEX_HOME=${shq(join(cfg.agentsHome, '.codex'))}`,
+    `test -r ${shq(req.seedFile)} && exec`,
+    ...(cfg.handMemoryMax ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=${shq(scopeUnit(req.tmuxSession))}`,
+      '-p', shq(`MemoryMax=${cfg.handMemoryMax}`), '-p', 'MemorySwapMax=0'] : []),
+    `env HOME=${shq(cfg.agentsHome)} CODEX_HOME=${shq(join(cfg.agentsHome, '.codex'))}`,
     shq(cfg.codexBin ?? 'codex'), ...codexArgs(cfg, req).map(shq), `"$(cat ${shq(req.seedFile)})"`,
   ].join(' ');
 }

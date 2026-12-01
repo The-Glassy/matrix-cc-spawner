@@ -1,24 +1,31 @@
-import { CodexWake } from './codex-wake.js';
-import { queueCodex } from './codex.js';
 /**
- * zulip-cc-spawner daemon — spawns, tracks and reaps Claude Code hands on
- * command from Zulip. See README.md and docs/PLAN.md.
+ * matrix-cc-spawner daemon — spawns, tracks and reaps Claude Code and Codex
+ * hands on command from Matrix. See README.md.
+ *
+ *  - The appservice token (`hands` appservice, namespace @cc-.*) creates the
+ *    spawner's own user and every hand's user and device (provision.ts).
+ *  - The spawner listens and speaks through its own matrix-mcp session
+ *    (mcpl-client.ts): an E2EE device of its own, cross-signed, that joins a
+ *    room only on an allowed user's invitation.
  */
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { SpawnerActions } from './actions.js';
-import { GroupChecker } from './auth.js';
-import { loadConfig, REGISTRY_PATH, STATE_DIR, STATE_PATH } from './config.js';
-import { ControlState, ZulipControl } from './control.js';
+import { queueCodex } from './codex.js';
+import { CodexWake } from './codex-wake.js';
+import { handInviteFrom, loadConfig, REGISTRY_PATH, STATE_DIR, type SpawnerConfig } from './config.js';
+import { MatrixControl } from './control.js';
 import { makeHost } from './host.js';
 import { ClaudeLauncher } from './launcher.js';
-import { ZulipNotifier } from './notifier.js';
+import { loadAppservice, MatrixApi, type DeviceCreds } from './matrix.js';
+import { McplLink, type McplChildSpec } from './mcpl-client.js';
+import { matrixDisplayName } from './names.js';
+import { MatrixNotifier, type MatrixSender } from './notifier.js';
 import { Provisioner } from './provision.js';
 import { Reaper } from './reaper.js';
 import { Registry } from './registry.js';
 import { Tmux } from './tmux.js';
 import { TranscriptWatcher } from './transcript-watch.js';
-import { loadZuliprc, ZulipClient } from './zulip.js';
 
 const log = (msg: string) => console.log(`${new Date().toISOString()} [spawner] ${msg}`);
 
@@ -54,38 +61,90 @@ function acquireLock(path: string): () => void {
   throw new Error(`could not take the lock ${path}`);
 }
 
+/** The spawner's own user and device: created/logged in with the appservice token, kept in the state dir. */
+export async function spawnerDevice(api: MatrixApi, cfg: SpawnerConfig, path: string): Promise<DeviceCreds> {
+  const userId = api.userId(cfg.spawnerLocalpart);
+  await api.register(cfg.spawnerLocalpart);
+  if ((await api.displayName(userId)) !== cfg.spawnerDisplayName) await api.setDisplayName(userId, cfg.spawnerDisplayName);
+  let recorded: DeviceCreds | undefined;
+  if (existsSync(path)) recorded = JSON.parse(readFileSync(path, 'utf8')) as DeviceCreds;
+  if (recorded && recorded.user_id === userId && recorded.homeserver === api.homeserver) {
+    const who = await api.whoami(recorded.access_token);
+    if (who?.user_id === userId && who.device_id === recorded.device_id) return recorded;
+  }
+  // Same device id when there is one: its keys are in the same store.
+  const creds = await api.login(userId, recorded?.user_id === userId ? recorded.device_id : 'SPAWNER', cfg.spawnerDisplayName);
+  writeFileSync(path, JSON.stringify(creds, null, 2) + '\n', { mode: 0o600 });
+  return creds;
+}
+
+/** The spawner's matrix-mcp: listener with raw content, invitations from allowed users only, few tools. */
+export function spawnerChild(cfg: SpawnerConfig, stateDir: string): McplChildSpec {
+  return {
+    command: cfg.matrixMcpBin,
+    args: ['serve'],
+    env: {
+      HOME: process.env.HOME ?? cfg.agentsHome,
+      PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+      MATRIX_MCP_CONFIG: join(stateDir, 'spawner-matrix.json'),
+      MATRIX_MCP_DATA_DIR: join(stateDir, 'spawner-store'),
+      MATRIX_MCPL_STATE_DIR: join(stateDir, 'spawner-listener'),
+      MATRIX_MCPL_INVITE_FROM: handInviteFrom({ allowedUsers: cfg.allowedUsers, allowedResidents: cfg.allowedResidents }).join(','),
+      MATRIX_MCPL_RAW_CONTENT: '1',
+      MATRIX_MCP_TOOLS: 'matrix_whoami,matrix_send_message,matrix_create_dm,matrix_get_room_info',
+      ...(cfg.botUsers ? { MATRIX_MCPL_BOT_USERS: cfg.botUsers } : {}),
+    },
+  };
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   const release = acquireLock(join(STATE_DIR, 'spawner.lock'));
 
-  const spawnerClient = new ZulipClient(loadZuliprc(config.spawnerRc));
-  const adminClient = new ZulipClient(loadZuliprc(config.adminRc));
-  if (spawnerClient.site !== adminClient.site) throw new Error(`spawnerRc and adminRc point at different realms (${spawnerClient.site} vs ${adminClient.site})`);
+  const api = new MatrixApi(loadAppservice(config.appserviceFile));
+  const me = await spawnerDevice(api, config, join(STATE_DIR, 'spawner-matrix.json'));
+  log(`spawner user ${me.user_id}, device ${me.device_id}`);
 
   const registry = new Registry(REGISTRY_PATH);
   registry.load();
   const host = makeHost(config.agentsUser);
   const tmux = new Tmux(host, config.tmuxSocket);
-  const notifier = new ZulipNotifier(spawnerClient);
-  const provisioner = new Provisioner(adminClient);
+  const provisioner = new Provisioner(api, me.user_id);
   const launcher = new ClaudeLauncher(config, tmux);
-  let control: ZulipControl | undefined;
+
+  let control: MatrixControl | undefined;
+  let codexWake: CodexWake | undefined;
+  const link = new McplLink(spawnerChild(config, STATE_DIR), (messages) => control?.onIncoming(messages));
+  const sender: MatrixSender = {
+    async send(roomId, body, opts = {}) {
+      const r = await link.callTool('matrix_send_message', {
+        room_id: roomId, body, ...(opts.threadId ? { thread_id: opts.threadId } : {}), mentions: opts.mentions ?? [],
+      });
+      if (typeof r.event_id !== 'string') throw new Error('matrix_send_message returned no event id');
+      return r.event_id;
+    },
+    async serverTime(roomId, eventId) {
+      return (await api.event(me.user_id, roomId, eventId)).origin_server_ts;
+    },
+    async directRoom(userId) {
+      const r = await link.callTool('matrix_create_dm', { user_id: userId, encrypted: true });
+      if (typeof r.room_id !== 'string') throw new Error('matrix_create_dm returned no room id');
+      return r.room_id;
+    },
+  };
+  const notifier = new MatrixNotifier(sender);
   const watcher = new TranscriptWatcher(
     registry,
     host,
     tmux,
     notifier,
-    { agentsHome: config.agentsHome, projectDir: config.projectDir },
-    () => control?.name ?? 'spawner',
+    { agentsHome: config.agentsHome, projectDir: config.projectDir, claudeConfigDir: config.claudeConfigDir },
+    () => control?.name ?? config.spawnerDisplayName,
     { rows: config.paneRows, maxRows: config.paneMaxRows },
   );
-  // Asked as the hand's own bot: covers every stream it posted in.
-  const lastPost = (e: { botEmail: string }) => provisioner.lastPostOf(e.botEmail, (c) => new ZulipClient(c));
-  const reaper = new Reaper(registry, tmux, notifier, config, lastPost);
-  const codexWake = new CodexWake(registry, notifier,
-    (e, id) => provisioner.messageAsHand(e.botEmail, id, (c) => new ZulipClient(c)),
-    (e, text) => queueCodex(host, config, e.sessionId, text));
+  const reaper = new Reaper(registry, tmux, notifier, config, (e) => provisioner.lastPostOf(e.botUserId));
+  codexWake = new CodexWake(registry, notifier, (e) => matrixDisplayName(e), (e, text) => queueCodex(host, config, e.sessionId, text));
   const actions = new SpawnerActions({
     config,
     registry,
@@ -95,21 +154,32 @@ async function main(): Promise<void> {
     launcher,
     notifier,
     watcher,
-    groupCheck: new GroupChecker(spawnerClient).check,
-    realm: spawnerClient.site,
+    realm: api.serverName,
     codexWake,
     codexBoundary: async (e) => {
-      const messages = await spawnerClient.messages([
-        { operator: 'stream', operand: e.streamId }, { operator: 'topic', operand: e.topic },
-      ], 'newest', 1, 0);
-      return Math.max(0, ...messages.map((m) => m.id));
+      // The newest message in the home room, by server time: the hand's own catch-up ends there.
+      const { chunk } = await api.recentEvents(me.user_id, e.roomId, 1);
+      return chunk[0]?.origin_server_ts ?? Date.now();
     },
   });
-  control = new ZulipControl(spawnerClient, actions, notifier, config, new ControlState(STATE_PATH),
-    codexWake);
+  const handName = (userId: string) => {
+    const entry = registry.currentHands().find((e) => e.botUserId === userId);
+    return entry ? matrixDisplayName(entry) : undefined;
+  };
+  control = new MatrixControl(
+    { userId: me.user_id, displayName: config.spawnerDisplayName },
+    actions,
+    notifier,
+    config,
+    () => link.connectedAt,
+    (roomId) => link.roomLabel(roomId),
+    handName,
+    codexWake,
+  );
 
   await actions.enqueue(() => reaper.reconcile());
-  await control.start();
+  await link.start();
+  log(`listening as ${me.user_id} in ${link.channels.size} room(s)`);
 
   const timers = [
     setInterval(() => void actions.enqueue(() => reaper.sweep()), config.reapIntervalMs),
@@ -119,7 +189,7 @@ async function main(): Promise<void> {
   const shutdown = (sig: string) => {
     log(`${sig} — shutting down (hands keep running)`);
     for (const t of timers) clearInterval(t);
-    control?.stop();
+    link.stop();
     registry.save();
     release();
     process.exit(0);

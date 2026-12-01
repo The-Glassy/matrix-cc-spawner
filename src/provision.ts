@@ -1,111 +1,117 @@
 /**
- * Hand identities — one Zulip generic bot per hand, owned by the operator's
- * (human) account, whose key is used here and nowhere else.
+ * Hand identities — one Matrix user per hand, in the exclusive namespace of
+ * the `hands` appservice (`@cc-.*`). The appservice token registers the user,
+ * logs in its device, joins it to its home room, renames and retires it; the
+ * hand itself only ever holds its own device's access token.
  *
- * NB a bot may post to any stream its OWNER is subscribed to (Zulip
- * zerver/lib/streams.py, access_stream_for_send_message). The owner should be
- * a dedicated service account with few private streams (docs/PLAN.md).
+ * Each hand directory gets its own device (a fresh device id per directory),
+ * because a device's E2EE keys live in that directory's matrix-mcp store: a
+ * new store under an old device id would collide with the keys the server
+ * already holds for it.
  */
-import { ZulipApiError, type ZulipClient, type ZulipCreds } from './zulip.js';
+import { randomBytes } from 'node:crypto';
+import { lastPostOf, MatrixApi, MatrixApiError, type DeviceCreds } from './matrix.js';
 
 const log = (msg: string) => console.log(`${new Date().toISOString()} [provision] ${msg}`);
 
 export interface BotIdentity {
-  userId: number;
-  email: string;
-  apiKey: string;
+  userId: string;
 }
 
-/** Zulip builds a bot's email as `<short_name>-bot@<realm host>`. */
-export function botEmailPrefix(shortName: string): string {
-  return `${shortName.toLowerCase()}-bot@`;
+export function newDeviceId(): string {
+  return `HAND${randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
 export class Provisioner {
-  constructor(private readonly admin: ZulipClient) {}
+  constructor(
+    private readonly api: MatrixApi,
+    /** The spawner's own user: it invites hands into rooms it is in. */
+    private readonly spawnerUserId: string,
+  ) {}
 
-  /** An owned bot with this short name, with its key, or undefined. */
-  async find(shortName: string, expectedName?: string): Promise<BotIdentity | undefined> {
-    const prefix = botEmailPrefix(shortName);
-    const bot = (await this.admin.ownedBots()).find((b) => b.username.toLowerCase().startsWith(prefix));
-    if (!bot) return undefined;
-    const { user } = await this.admin.user(bot.username);
-    if (expectedName && user.full_name !== expectedName) throw new Error('bot name collision — refusing to reuse a different persona');
-    return { userId: user.user_id, email: bot.username, apiKey: bot.api_key };
+  userIdFor(localpart: string): string {
+    return this.api.userId(localpart);
   }
 
-  /**
-   * Find, else create. A create that errors or times out may still have
-   * happened server-side, so the owned-bot list is re-read before giving up.
-   */
-  async ensure(fullName: string, shortName: string, strictName = false): Promise<{ bot: BotIdentity; created: boolean }> {
-    const existing = await this.find(shortName, strictName ? fullName : undefined);
-    if (existing) return { bot: existing, created: false };
+  /** The hand's user, created if it does not exist; its display name set. */
+  async ensure(displayName: string, localpart: string): Promise<{ bot: BotIdentity; created: boolean }> {
+    const userId = this.api.userId(localpart);
+    let created: boolean;
     try {
-      await this.admin.createBot(fullName, shortName);
-      log(`created bot ${fullName} (${shortName})`);
+      created = await this.api.register(localpart);
     } catch (err) {
-      const again = await this.find(shortName, strictName ? fullName : undefined).catch(() => undefined);
-      if (again) {
-        log(`create of ${shortName} reported "${(err as Error).message}" but the bot exists — using it`);
-        return { bot: again, created: true };
-      }
-      throw new Error(explain(err as Error, shortName));
+      throw new Error(explain(err as Error, userId));
     }
-    const bot = await this.find(shortName, strictName ? fullName : undefined);
-    if (!bot) throw new Error(`created bot ${shortName} but cannot find it among the owner's bots`);
-    return { bot, created: true };
-  }
-
-  /** Subscribe a bot to an EXISTING stream (Zulip would create a missing one). */
-  async subscribe(botUserId: number, streamName: string): Promise<void> {
-    await this.admin.streamId(streamName); // throws if the stream does not exist
-    const r = await this.admin.subscribe([streamName], [botUserId]);
-    if (r.unauthorized?.length) {
-      throw new Error(`the bot owner may not subscribe bots to #${streamName} (private stream they are not in?)`);
-    }
-  }
-
-  async deactivate(botUserId: number): Promise<void> {
-    await this.admin.deactivateBot(botUserId);
-  }
-
-  async rename(botUserId: number, fullName: string): Promise<void> {
-    await this.admin.updateBot(botUserId, fullName);
-  }
-
-  async messageAsHand(botEmail: string, id: number, makeClient: (c: ZulipCreds) => ZulipClient) {
-    const bot = (await this.admin.ownedBots()).find((b) => b.username.toLowerCase() === botEmail.toLowerCase());
-    if (!bot) throw new Error('hand bot not owned');
-    const own = makeClient({ email: bot.username, key: bot.api_key, site: this.admin.site });
-    return (await own.messages([], id, 0, 0)).find((m) => m.id === id);
+    if (created) log(`registered ${userId}`);
+    if ((await this.api.displayName(userId)) !== displayName) await this.api.setDisplayName(userId, displayName);
+    return { bot: { userId }, created };
   }
 
   /**
-   * Epoch ms of the newest message a hand's bot sent, anywhere. Asked with the
-   * bot's OWN key (`sender:me`), so posts in streams the spawner is not in
-   * count too. Bots' keys come from the owner's bot list.
+   * Credentials for the hand's matrix-mcp: the recorded device when its token
+   * still works, else a fresh login — on the recorded device id when there is
+   * one (its keys are in the same store), else on a new one.
    */
-  async lastPostOf(botEmail: string, makeClient: (c: ZulipCreds) => ZulipClient): Promise<number | undefined> {
-    const bot = (await this.admin.ownedBots()).find((b) => b.username.toLowerCase() === botEmail.toLowerCase());
-    if (!bot) throw new Error(`${botEmail} is not among the owner's bots`);
-    const own = makeClient({ email: bot.username, key: bot.api_key, site: this.admin.site });
-    const [m] = await own.messages([{ operator: 'sender', operand: 'me' }], 'newest', 1, 0);
-    return m ? m.timestamp * 1000 : undefined;
+  async credentials(userId: string, recorded: DeviceCreds | undefined, displayName: string): Promise<DeviceCreds> {
+    if (recorded && recorded.user_id === userId && recorded.homeserver === this.api.homeserver) {
+      const who = await this.api.whoami(recorded.access_token);
+      if (who?.user_id === userId && who.device_id === recorded.device_id) return recorded;
+    }
+    const deviceId = recorded?.user_id === userId ? recorded.device_id : newDeviceId();
+    return this.api.login(userId, deviceId, displayName);
   }
 
-  credsFor(bot: BotIdentity): ZulipCreds {
-    return { email: bot.email, key: bot.apiKey, site: this.admin.site };
+  /** Bring a hand into a room the spawner is in: invite (as the spawner), then join. */
+  async subscribe(botUserId: string, roomId: string): Promise<void> {
+    const membership = await this.api.membership(botUserId, roomId, botUserId).catch(() => undefined);
+    if (membership === 'join') return;
+    if (membership !== 'invite') {
+      try {
+        await this.api.invite(this.spawnerUserId, roomId, botUserId);
+      } catch (err) {
+        if (err instanceof MatrixApiError && err.status === 403) {
+          throw new Error('I may not invite into this room (ask a room admin to let members invite, or invite the hand yourself)');
+        }
+        throw err;
+      }
+    }
+    await this.api.join(botUserId, roomId);
+  }
+
+  /**
+   * Retire a hand's user (`delete`): leave every room, log out every device
+   * (its tokens stop working, its device keys go), mark the name. The account
+   * itself stays in the namespace — Matrix user ids are never reused for
+   * anyone else, and a later hand of the same name gets it back.
+   */
+  async deactivate(botUserId: string): Promise<void> {
+    for (const roomId of await this.api.joinedRooms(botUserId)) {
+      try {
+        await this.api.leave(botUserId, roomId);
+      } catch (err) {
+        log(`leave ${roomId} as ${botUserId}: ${(err as Error).message}`);
+      }
+    }
+    await this.api.logoutAll(botUserId);
+    await this.api.setDisplayName(botUserId, 'deleted hand').catch(() => undefined);
+  }
+
+  async rename(botUserId: string, displayName: string): Promise<void> {
+    await this.api.setDisplayName(botUserId, displayName);
+  }
+
+  /** Epoch ms of the newest message the hand sent in any room it is in. */
+  lastPostOf(botUserId: string): Promise<number | undefined> {
+    return lastPostOf(this.api, botUserId);
   }
 }
 
-function explain(err: Error, shortName: string): string {
-  const m = err.message;
-  if (/already in use|already exists/i.test(m)) {
-    return `a bot named ${shortName} exists but is not active under the owner — reactivate it in Settings → Bots, or pick another name (${m})`;
+function explain(err: Error, userId: string): string {
+  if (err instanceof MatrixApiError && err.errcode === 'M_EXCLUSIVE') {
+    return `${userId} is outside the spawner's appservice namespace (${err.message})`;
   }
-  if (err instanceof ZulipApiError && (err.status === 403 || /permission|not allowed/i.test(m))) {
-    return `the bot owner account may not create bots (${m})`;
+  if (err instanceof MatrixApiError && (err.status === 401 || err.errcode === 'M_UNKNOWN_TOKEN')) {
+    return 'the homeserver does not accept the spawner\'s appservice token';
   }
-  return `could not create bot ${shortName}: ${m}`;
+  return `could not create ${userId}: ${err.message}`;
 }

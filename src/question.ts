@@ -1,6 +1,6 @@
 import { canonicalHandTarget } from './names.js';
 /**
- * Ported from cc-spawner (src/question.ts); posts reworded for Zulip;
+ * Ported from cc-spawner (src/question.ts); posts reworded for Matrix;
  * tmux via the Tmux class.
  *
  * Multiple-choice bridge — when a spawned bot's session raises an
@@ -33,7 +33,7 @@ import { canonicalHandTarget } from './names.js';
  *  - the transcript belongs to the hand, so nothing from it is ever posted as
  *    the request: the post is what the terminal shows.
  *
- * ONE RULE FOR ANSWERS: a prompt takes an answer from Zulip only when the pane
+ * ONE RULE FOR ANSWERS: a prompt takes an answer from Matrix only when the pane
  * positively shows what is being approved — the dialog from its title down
  * (dialogTitleRow). Whatever the pane does not prove is not assumed: a prompt
  * whose start is not on screen takes no key from here, whether a pending call
@@ -115,7 +115,7 @@ export interface PendingQ {
   /** The dialog's rows from its title (or the top of the pane) to the end of
    *  its command box, as displayed: queue position, description, command. */
   shown?: string;
-  /** No verified way to answer this from Zulip: no key is sent to it. */
+  /** No verified way to answer this from Matrix: no key is sent to it. */
   requiresTerminal?: boolean;
   /** Why: `cut` — the pane does not show the dialog from its title down, so the
    *  request, or whose it is, cannot be shown (and the pane could not be made
@@ -156,7 +156,7 @@ export interface PendingQuestion {
   /** Relay id of the channel post presenting the dialog — the reply target. */
   messageId?: string;
   /** Id of the last post of it, when it took several. An answer counts for
-   *  this dialog only if it was sent after all of it was in the topic. */
+   *  this dialog only if it was sent after all of it was in the room. */
   lastMessageId?: string;
   postedAt: string;
   /** The question currently on screen (dialogs are bridged screen by screen). */
@@ -172,7 +172,7 @@ export interface PendingQuestion {
    *  keys included — makes it take another. */
   answered?: boolean;
   /** The post shows only the head and the tail of a very long request. It is
-   *  not approved from Zulip on that: `show` posts all of it first. */
+   *  not approved from Matrix on that: `show` posts all of it first. */
   abridged?: boolean;
   /** The run of the spawner that made this post (TranscriptWatcher.run). A
    *  permission prompt's post takes an answer only in that run: one read back
@@ -659,7 +659,7 @@ function parsePermissionPane(lines: string[], bold: string[], open: OpenToolUse[
   const bound = bindBash(prefix, frame, axInput && titleIdx >= 0 ? { title: title!, start: titleIdx + 1 } : undefined, open, titleAt);
   const tie = bound?.fits.length === 1 ? bound.fits[0] : undefined;
   const lookalikes = bound && bound.fits.length > 1 ? bound.fits.map((u) => u.id) : undefined;
-  // An answer from Zulip needs a post that shows what is being approved — the
+  // An answer from Matrix needs a post that shows what is being approved — the
   // dialog from its proven title down — a known way of giving it, and a screen
   // that can later be told to show this request and not one like it:
   //  - one fitting call identifies it;
@@ -897,17 +897,17 @@ function maskExpiryClock(detail: string, cut: boolean): string {
   return before + '…' + detail.slice(notice.index + notice[1].length);
 }
 
-const POST_BUDGET = 9000; // Zulip's limit is 10000
+const POST_BUDGET = 9000; // Matrix's limit is 10000
 
-/** A dialog as topic posts: what to send, in order, and whether that shows
+/** A dialog as room posts: what to send, in order, and whether that shows
  *  only part of the request (PendingQuestion.abridged). */
 export interface QuestionPosts {
   posts: string[];
   abridged: boolean;
 }
 
-/** Render the dialog as a topic post. Explicit about the one thing observers
- *  get wrong: the hand cannot read Zulip right now — talking to it in natural
+/** Render the dialog as a room post. Explicit about the one thing observers
+ *  get wrong: the hand cannot read Matrix right now — talking to it in natural
  *  language goes nowhere; answers must go through the spawner. */
 export function formatQuestionPost(entry: BotEntry, pending: PendingQuestion, spawner: string, target = canonicalHandTarget(entry)): string {
   return formatQuestionPosts(entry, pending, spawner, target).posts[0];
@@ -924,8 +924,8 @@ export function formatQuestionPosts(entry: BotEntry, pending: PendingQuestion, s
       ? `\n*(part of a ${pending.parts.length}-question dialog — ${pending.parts.join(', ')} — I'll post each part as it comes up)*`
       : '';
   const parts: string[] = [
-    `❓ **${entry.personaName}** is asking a multiple-choice question — its session is **blocked on a dialog and cannot see Zulip**. 🤖 Answering in natural language will NOT work (that includes other models): answers must go through me, via @-mention:`,
-    `\`@**${spawner}** answer ${target} <choice>\` — a number (\`2\`)${q.multiSelect ? ', several (`1,3`)' : ''}, custom text (\`text: …\`), or \`esc\` to dismiss. In this topic, \`@**${spawner}** <choice>\` is enough.`,
+    `❓ **${entry.personaName}** is asking a multiple-choice question — its session is **blocked on a dialog and cannot see Matrix**. 🤖 Answering in natural language will NOT work (that includes other models): answers must go through me, via @-mention:`,
+    `\`@${spawner} answer ${target} <choice>\` — a number (\`2\`)${q.multiSelect ? ', several (`1,3`)' : ''}, custom text (\`text: …\`), or \`esc\` to dismiss. In this room, \`@${spawner} <choice>\` is enough.`,
     `**${q.question}**${q.multiSelect ? ' *(pick any)*' : ''}${partsNote}`,
   ];
   for (const [i, opt] of q.options.entries()) parts.push(`> ${i + 1}. **${opt.label}**`);
@@ -942,7 +942,7 @@ const ABRIDGED_END = 2400;
  *  request is not posted whole at all. */
 const MIN_ROWS_ROOM = 2000;
 
-/** Why a prompt is not answered from Zulip, for its post. */
+/** Why a prompt is not answered from Matrix, for its post. */
 function terminalOnly(q: PendingQ): string {
   const no = 'This permission prompt requires terminal input.';
   switch (q.terminalWhy) {
@@ -985,17 +985,17 @@ function formatPermissionPosts(entry: BotEntry, q: PendingQ, spawner: string, ta
   let ticks = 3;
   for (const run of detail.match(/`{3,}/g) ?? []) ticks = Math.max(ticks, run.length + 1);
   const fence = (part: string[]) => fenced(part, ticks);
-  const show = `\`@**${spawner}** show ${target}\``;
-  const answer = `Answer with the displayed option number: \`@**${spawner}** answer ${target} <number>\`. In this topic, \`@**${spawner}** <number>\` is enough. Use \`esc\` to dismiss.`;
+  const show = `\`@${spawner} show ${target}\``;
+  const answer = `Answer with the displayed option number: \`@${spawner} answer ${target} <number>\`. In this room, \`@${spawner} <number>\` is enough. Use \`esc\` to dismiss.`;
   const options = [`**${q.question}**`, ...q.options.map((opt, i) => `> ${i + 1}. **${opt.label}**`)];
   // The notice in the request counts from the post's time; this says when that is.
   if (q.expiry && !q.requiresTerminal) {
     const when = q.expiry.at !== undefined ? ` — <time:${new Date(q.expiry.at).toISOString().replace(/\.\d+Z$/, 'Z')}>` : '';
     options.push(`⏳ Claude Code refuses this request by itself in ${q.expiry.clock}${when}. An answer after that is not passed on.`);
   }
-  const blocked = `🔐 **${entry.personaName}** is waiting on a permission prompt — its session is **blocked on a dialog and cannot see Zulip**. 🤖 Natural-language replies will NOT reach it (other models included).`;
+  const blocked = `🔐 **${entry.personaName}** is waiting on a permission prompt — its session is **blocked on a dialog and cannot see Matrix**. 🤖 Natural-language replies will NOT reach it (other models included).`;
   const title = `**${collapse(q.title ?? 'Permission request')}**`;
-  // Posted again (PendingQuestion.renewed): say so, or the topic shows one
+  // Posted again (PendingQuestion.renewed): say so, or the room shows one
   // request twice with no word on which post counts.
   const again = renewed && !q.requiresTerminal
     ? ['♻️ This replaces an earlier post of this request, which takes no answer any more: I was restarted since it was made, or the hand has moved to another terminal pane.']
@@ -1058,12 +1058,12 @@ function formatPermissionPosts(entry: BotEntry, q: PendingQ, spawner: string, ta
     : posts ? [
       ...again,
       `This request is too long to post unasked (${rows.length} rows): below are its first and last rows. ${show} posts all of it, in ${posts.length} messages, ` +
-        `and I pass on an approval only after that. \`@**${spawner}** answer ${target} esc\` dismisses it as it is.`,
+        `and I pass on an approval only after that. \`@${spawner} answer ${target} esc\` dismisses it as it is.`,
     ]
     : [
       ...again,
       `This request cannot be posted whole (it has a row too long for a message): below are its first and last rows, and I pass on no approval of it. ` +
-        `\`@**${spawner}** answer ${target} esc\` dismisses it as it is.`,
+        `\`@${spawner} answer ${target} esc\` dismisses it as it is.`,
     ];
   const clip = (post: string) => (post.length > POST_BUDGET ? post.slice(0, POST_BUDGET - 1) + '…' : post);
   const gap = posts ? `*… ${hidden} rows not shown here — ${show} posts them …*` : `*… ${hidden} rows not shown here …*`;

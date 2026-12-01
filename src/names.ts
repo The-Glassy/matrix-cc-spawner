@@ -47,3 +47,21 @@ export function canonicalHandTarget(entry: { tmuxSession: string }): string {
   return 'hand:' + encodeURIComponent(entry.tmuxSession)
     .replace(/[!'()*_.~]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
+
+/** Localpart of a hand's Matrix user: its tmux name, inside the appservice
+ *  namespace (`cc-scout` → @cc-scout; Codex `cx-scout` → @cc-cx-scout). */
+export function handLocalpart(tmuxSession: string, prefix = 'cc-'): string {
+  const local = tmuxSession.toLowerCase();
+  return local.startsWith(prefix) ? local : `${prefix}${local}`;
+}
+
+/** The friendly part of a hand's name, as it was given (case kept). */
+export function friendlyPart(entry: { personaName: string; suffix: string; friendlyName?: string }): string {
+  return entry.friendlyName ?? entry.personaName.match(/^\[[^\]]+\] (.+)$/)?.[1] ?? entry.suffix;
+}
+
+/** What Matrix shows: `CC <model> <name>` for Claude, `Codex <name>` for Codex. */
+export function matrixDisplayName(entry: { personaName: string; suffix: string; friendlyName?: string; engine?: string; model: string }): string {
+  const name = friendlyPart(entry);
+  return (entry.engine ?? inferEngine(entry.model)) === 'codex' ? `Codex ${name}` : `CC ${modelSlug(entry.model)} ${name}`;
+}

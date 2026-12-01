@@ -2,12 +2,11 @@ import { type DirectoryIdentity } from './directory-owner.js';
 /**
  * Persistent registry of spawned hands — ~/.cc-spawner/registry.json.
  * Atomic writes (tmp + rename). Stopped entries are kept as history; reviving
- * a name adds a fresh entry (the same Zulip bot makes it the same identity).
+ * a name adds a fresh entry (the same Matrix user makes it the same identity).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { canonicalHandTarget, handIdentityName, isHandTarget } from './names.js';
-import { botEmailPrefix } from './provision.js';
+import { canonicalHandTarget, handIdentityName, handLocalpart, isHandTarget, matrixDisplayName } from './names.js';
 import type { PendingQuestion } from './question.js';
 
 /**
@@ -22,24 +21,25 @@ export type BotStatus = 'provisioning' | 'alive' | 'reaped' | 'cleanup' | 'faile
 export interface BotEntry {
   /** Name suffix — 4 random hex or the operator-chosen friendly name. */
   suffix: string;
-  /** The hand's Zulip full name, e.g. Claude-Code-opus-5-5-scout. */
+  /** The hand's registry name, e.g. `[cc-opus-5-5/h] scout`; its Matrix
+   *  display name is derived from it (names.ts matrixDisplayName). */
   personaName: string;
   /** Set only by explicit rename; suffix and all session identifiers stay fixed. */
   friendlyName?: string;
   /** Previous friendly/full names, reserved to this tmux identity across launches. */
   nameAliases?: string[];
-  /** The hand's Zulip bot. Its API key is never stored here (owner can read it
-   *  back). 0/'' while provisioning has not created or found it yet. */
-  botUserId: number;
-  botEmail: string;
+  /** The hand's Matrix user (@cc-<name>:server, in the appservice namespace).
+   *  Its access token lives only in its hand directory. '' while provisioning
+   *  has not created or found it yet. */
+  botUserId: string;
   /** Positive provenance only; absent on old/adopted records. Never infer ownership. */
   botCreatedBySpawner?: boolean;
   tmuxSession: string;
-  /** Home: the stream + topic it was spawned in. Stream id survives renames. */
-  streamName: string;
-  streamId: number;
-  topic: string;
-  /** Per-hand files: zuliprc, bridge config, seed, zulip_mcp state. */
+  /** Home: the room it was spawned in. The id survives renames; the name is
+   *  what the room was called then (for lists and messages). */
+  roomName: string;
+  roomId: string;
+  /** Per-hand files: Matrix credentials and E2EE store, bridge config, seed. */
   handDir: string;
   /** True only after writing files into a directory exclusively created by us. */
   handDirReady?: boolean;
@@ -62,14 +62,15 @@ export interface BotEntry {
   effort?: string;
   /** Claude Code conversation id — assigned at first launch, --resume'd on revival. */
   sessionId: string;
-  /** Inclusive model-owned backscroll boundary; wake owns only newer ids. */
+  /** Inclusive model-owned backscroll boundary (server time, ms); the wake
+   *  queue owns only messages after it. */
   codexCatchupThrough?: number;
   /** Unknown for some historical hands; revival must never assign a creator. */
-  spawnedBy?: { userId: number; username: string };
+  spawnedBy?: { userId: string; username: string };
   spawnedAt: string;
-  /** Last PUBLIC Zulip activity (message/reaction) the spawner observed. */
+  /** Last PUBLIC Matrix activity (a message) the spawner observed. */
   lastActivity: string;
-  /** First message the hand posted after this launch — proof it hears Zulip. */
+  /** First message the hand posted after this launch — proof it hears Matrix. */
   firstPostAt?: string;
   /** The "hasn't said anything since spawn" warning was posted. */
   silenceWarned?: boolean;
@@ -87,14 +88,23 @@ export interface BotEntry {
   /** …in a window someone had split: the rows that window had before, which
    *  is what it goes back to. */
   paneWindowRows?: number;
-  /** A dialog the session is blocked on (posted to the home topic). */
+  /** A dialog the session is blocked on (posted to the home room). */
   pendingQuestion?: PendingQuestion;
-  /** Snapshot only: no TUI is left open while waiting for a Zulip answer. */
+  /** Snapshot only: no TUI is left open while waiting for a Matrix answer. */
   pendingModelMenu?: {
     options: { number: number; label: string; model: string }[];
     effort?: string;
     postedAt: string;
   };
+}
+
+/** The display name, or nothing for a record it cannot be derived from. */
+function safeDisplayName(e: BotEntry): string | undefined {
+  try {
+    return matrixDisplayName(e);
+  } catch {
+    return undefined;
+  }
 }
 
 export class Registry {
@@ -134,20 +144,18 @@ export class Registry {
     return this.entries.filter((e) => e.status === 'alive' || e.status === 'provisioning' || e.status === 'cleanup');
   }
 
-  /** An ALIVE entry by suffix, persona name, bot email or tmux session. */
+  /** An ALIVE entry by suffix, persona name, Matrix id or display name, or tmux session. */
   findAlive(target: string): BotEntry | undefined {
     const matches = this.matchingHands(target);
     return matches.length === 1 && matches[0].status === 'alive' ? matches[0] : undefined;
   }
 
   private matches(e: BotEntry, target: string): boolean {
-    // Keep 0e768759 command mention handling: no silent mentions or ID stripping.
-    // In particular a name carrying another bot's ID must never select this bot.
-    const mentionedId = target.match(/\|(\d+)/)?.[1];
-    if (mentionedId !== undefined && Number(mentionedId) !== e.botUserId) return false;
-    const t = handIdentityName(target.toLowerCase().replace(/^@\*\*|\*\*$/g, ''));
-    return [e.suffix, e.personaName, e.botEmail, e.tmuxSession, e.friendlyName, ...(e.nameAliases ?? [])]
-      .some((name) => name !== undefined && handIdentityName(name) === t);
+    // A Matrix id selects exactly that user; never a name that merely reads like one.
+    if (/^@[^:\s]+:\S+$/.test(target)) return e.botUserId !== '' && e.botUserId.toLowerCase() === target.toLowerCase();
+    const t = handIdentityName(target.toLowerCase());
+    return [e.suffix, e.personaName, e.botUserId, e.tmuxSession, e.friendlyName, safeDisplayName(e), ...(e.nameAliases ?? [])]
+      .some((name) => name !== undefined && name !== '' && handIdentityName(name) === t);
   }
 
   /** Latest launch per stable identity, without mutating historical records. */
@@ -185,22 +193,20 @@ export class Registry {
       .some((name) => name !== undefined && handIdentityName(name) === t));
   }
 
-  /** All historical names remain reserved, including stopped/failed hands. */
-  nameCollision(result: BotEntry, reserveNewBotEmail = false): boolean {
+  /** All historical names remain reserved, including stopped/failed hands —
+   *  the Matrix user's localpart too, which exists before provisioning does. */
+  nameCollision(result: BotEntry, _reserveNewUser = false): boolean {
     const names = (e: BotEntry): string[] => [
-      e.suffix, e.tmuxSession, e.personaName, e.botEmail, e.friendlyName,
+      e.suffix, e.tmuxSession, e.personaName, e.botUserId, e.friendlyName, handLocalpart(e.tmuxSession),
       e.personaName.match(/^\[[^\]]+\] (.+)$/)?.[1], ...(e.nameAliases ?? []),
     ].filter((name): name is string => name !== undefined && name !== '').map(handIdentityName);
     const resultingNames = new Set(names(result));
-    // Before provisioning, the full email's realm suffix is not known. Reserve
-    // its Zulip-generated prefix too, across every historical name/alias.
-    const prefix = reserveNewBotEmail ? botEmailPrefix(result.tmuxSession) : undefined;
     return this.entries.some(e => e.tmuxSession !== result.tmuxSession &&
-      names(e).some(name => resultingNames.has(name) || prefix !== undefined && name.startsWith(prefix)));
+      names(e).some(name => resultingNames.has(name)));
   }
 
   /** Current launch, including activity during startup; never stopped history. */
-  byBotUserId(userId: number): BotEntry | undefined {
+  byBotUserId(userId: string): BotEntry | undefined {
     return this.entries.find((e) => (e.status === 'alive' || e.status === 'provisioning') && e.botUserId === userId);
   }
 
@@ -214,14 +220,14 @@ export class Registry {
     const name = handIdentityName(personaName);
     return [...this.entries]
       .reverse()
-      .find((e) => handIdentityName(e.personaName) === name && e.status !== 'provisioning' && e.botUserId > 0);
+      .find((e) => handIdentityName(e.personaName) === name && e.status !== 'provisioning' && e.botUserId !== '');
   }
 
   /** The entry that owns a hand name right now (alive, mid-spawn or awaiting cleanup). */
   busy(suffix: string, selectedSession?: string): BotEntry | undefined {
     const s = suffix.toLowerCase();
     // Preserve the legacy suffix guard, but a rename alias may only occupy the
-    // selected identity. Session/email matches must not steal a spawn name.
+    // selected identity. Session/user-id matches must not steal a spawn name.
     return this.occupied().find((e) => e.suffix.toLowerCase() === s ||
       (selectedSession === undefined || e.tmuxSession === selectedSession) &&
       [e.friendlyName, ...(e.nameAliases ?? [])].some((name) => name !== undefined && handIdentityName(name) === handIdentityName(s)));

@@ -161,9 +161,14 @@ export type PrepareMode =
   /** Pre-attestation workspace at <workRoot>/<name>; see adoptLegacyDirectory. */
   | { kind: 'adopt-legacy'; name: string; references: string[] };
 
+/** Claude Code's global config: in CLAUDE_CONFIG_DIR when the hands have one, else ~/.claude.json. */
+export function claudeJsonPath(cfg: Pick<SpawnerConfig, 'agentsHome' | 'claudeConfigDir'>): string {
+  return cfg.claudeConfigDir ? join(cfg.claudeConfigDir, '.claude.json') : join(cfg.agentsHome, '.claude.json');
+}
+
 export async function prepareWorkDir(host: AgentHost, cfg: SpawnerConfig, workDir: string, mode: PrepareMode, claudeTrust = true): Promise<DirectoryIdentity | undefined> {
   const workRoot = cfg.workRoot ?? resolve(cfg.projectDir, 'hands');
-  const { stdout } = await host.exec(cfg.nodeBin, ['-e', PREPARE_WORKDIR_JS, workDir, join(cfg.agentsHome, '.claude.json'),
+  const { stdout } = await host.exec(cfg.nodeBin, ['-e', PREPARE_WORKDIR_JS, workDir, claudeJsonPath(cfg),
     mode.kind === 'fresh' ? 'yes' : mode.kind === 'attest' ? 'no' : 'adopt-legacy', claudeTrust ? 'trust' : 'no-trust',
     JSON.stringify(mode.kind === 'attest' ? mode.identity ?? null : null),
     ...(mode.kind === 'adopt-legacy' ? [JSON.stringify({ root: workRoot, name: mode.name,

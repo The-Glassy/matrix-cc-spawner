@@ -198,7 +198,7 @@ export async function deletionPaths(host: AgentHost, cfg: SpawnerConfig, plan: D
   const { stdout } = await helperExec(() => host.exec(cfg.nodeBin, ['-e', DELETE_PATHS_JS, JSON.stringify([plan, remove, [cfg.handsDir, cfg.workRoot ?? resolve(cfg.projectDir, 'hands'), cfg.projectDir], references])]));
   const result = JSON.parse(stdout);
   if (result.error) {
-    // Validate even successful-exec error output before rendering it to Zulip.
+    // Validate even successful-exec error output before rendering it to Matrix.
     const e = result.error;
     const causes = ['filesystem', 'symlink refused', 'mount point refused (different device)',
       'symlink refused during removal', 'mount point refused during removal (different device)',
@@ -323,7 +323,7 @@ else console.log(JSON.stringify(running));
 }
 `;
 
-/** Only these errors carry a deliberately secret-free message to Zulip. */
+/** Only these errors carry a deliberately secret-free message to Matrix. */
 export class ProcessLivenessError extends Error {}
 
 /** Shared secret-free classification for every delete/list helper execution. */
