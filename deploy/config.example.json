@@ -14,7 +14,7 @@
   ],
   "botUsers": "@(cc-[a-z0-9._=-]+|glassy|junga|ima):smartie\\.team",
   "creatorOnlyControls": false,
-  "maxSessions": 4,
+  "maxSessions": 3,
   "inactivityMs": 86400000,
   "devMode": true,
   "tmuxSocket": "/run/user/2000/mxspawner/tmux.sock",
@@ -32,5 +32,6 @@
   "bridgePluginDir": "/home/glassy/.local/opt/mxspawner/bridge/plugins/mcpl-bridge",
   "handMemoryMax": "4G",
   "attributionHeaders": {},
-  "livenessIgnoreOlderProcesses": true
+  "livenessIgnoreOlderProcesses": true,
+  "seedsDir": "/home/glassy/hands/seeds"
 }

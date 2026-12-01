@@ -24,6 +24,7 @@ import { MatrixNotifier, type MatrixSender } from './notifier.js';
 import { Provisioner } from './provision.js';
 import { Reaper } from './reaper.js';
 import { Registry } from './registry.js';
+import { defaultSeedsDir, SeedStore } from './seeds.js';
 import { Tmux } from './tmux.js';
 import { TranscriptWatcher } from './transcript-watch.js';
 
@@ -156,6 +157,14 @@ async function main(): Promise<void> {
     watcher,
     realm: api.serverName,
     codexWake,
+    seeds: new SeedStore(defaultSeedsDir(), config.seedsDir),
+    resolveRoom: async (ref) => {
+      const roomId = ref.startsWith('#')
+        ? (await api.call<{ room_id: string }>('GET', `/_matrix/client/v3/directory/room/${encodeURIComponent(ref)}`, { as: me.user_id })).room_id
+        : ref;
+      const label = link.roomLabel(roomId);
+      return label === undefined ? undefined : { roomId, roomName: label };
+    },
     codexBoundary: async (e) => {
       // The newest message in the home room, by server time: the hand's own catch-up ends there.
       const { chunk } = await api.recentEvents(me.user_id, e.roomId, 1);

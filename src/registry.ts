@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import { canonicalHandTarget, handIdentityName, handLocalpart, isHandTarget, matrixDisplayName } from './names.js';
 import type { PendingQuestion } from './question.js';
+import type { SeedRecord } from './seeds.js';
 
 /**
  * provisioning: written BEFORE any side effect (bot, files, tmux) so a crash or
@@ -88,6 +89,8 @@ export interface BotEntry {
   /** …in a window someone had split: the rows that window had before, which
    *  is what it goes back to. */
   paneWindowRows?: number;
+  /** The seed (standing role) the hand runs on; its composed brief is <handDir>/brief.md. */
+  seed?: SeedRecord;
   /** A dialog the session is blocked on (posted to the home room). */
   pendingQuestion?: PendingQuestion;
   /** Snapshot only: no TUI is left open while waiting for a Matrix answer. */

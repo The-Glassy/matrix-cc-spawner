@@ -35,6 +35,50 @@ exactly one hand is blocked on a dialog, `@CC Spawner 2` / `yes` / `esc` answers
 
 `list` is a Markdown table (Element renders it); homes are room links.
 
+## Seeds (standing roles)
+
+A hand can start from a **seed**: a versioned Markdown file with front matter that gives it a standing role.
+
+```
+@CC Spawner seeds                               # list: name, version, what it does, model, who may spawn it
+@CC Spawner seed qa                             # show one; `seed common` shows the rules every hand gets
+@CC Spawner spawn name=qa1 seed=qa              # model/effort from the seed (qa: opus-5-5, effort high)
+@CC Spawner spawn gpt-6.2-sol name=qa2 seed=qa  # the pair's other half: an explicit model wins
+@CC Spawner reseed qa1 release-operator         # a running hand takes a new or updated seed
+```
+
+```markdown
+---
+name: qa                         # = file name
+description: one line            # shown by `seeds`
+version: 1                       # bump when the brief changes (git keeps the history)
+model: opus-5-5                  # or `models: [opus-5-5, gpt-6.2-sol]` for a pair (first = default)
+effort: high                     # optional; engine: claude|codex optional
+home: "#cc-qa:smartie.team"      # optional: the home when spawned from a direct chat
+spawners: ["@mk:smartie.team"]   # optional: only these may spawn or reseed with it
+---
+The brief: role, rules, what to post where, stop conditions.
+```
+
+- **Where seeds live**: the repo's [`seeds/`](seeds/) (defaults: `qa`, `release-operator`, `devops`,
+  `data-sources`, `research`) and the operator's `seedsDir` (ours), which overrides a default of the
+  same name. Files are read on every use: edits apply without a restart.
+- **Common rules**: every brief starts with [`seeds/_common.md`](seeds/_common.md) — no contact outside
+  our Matrix rooms or with third parties, no production change without the human gate, check every
+  claim, never print secrets, report in the home room — plus the operator's `_common.md` appended. An
+  operator file can add rules, never drop these.
+- **What the hand gets**: the composed brief (common rules + the seed's) is written to
+  `<handDir>/brief.md`. A Claude hand gets it as system instructions (`--append-system-prompt-file`,
+  on every launch) and its first turn points at it; a Codex hand gets its text in its first prompt.
+  The registry records seed, version, source and the brief's digest; `list` shows each hand's seed.
+- **Revival** keeps the hand's seed and brief; `spawn … name=<hand> seed=<other>` replaces them.
+- **`reseed <hand> <seed>`** (running hands): the brief file is replaced, then the hand is told by a
+  message — typed into its own pane (Claude) or queued (Codex) — to re-read it and follow it from
+  then on, and to say in one line what changes. Its conversation stays; what it did under the old
+  brief is not undone. A Claude hand's system instructions show the new file from its next launch.
+  If the message cannot be delivered, the old brief is restored and nothing is recorded. A blocked
+  hand (dialog open) must be answered first. Follows `creatorOnlyControls` and the seed's `spawners`.
+
 ## What a hand is
 
 | | Claude Code | Codex |
@@ -106,6 +150,7 @@ See [deploy/config.example.json](deploy/config.example.json). The appservice fil
 | `matrixMcpBin` | `matrix-mcp` (≥ the commit with `MATRIX_MCPL_RAW_CONTENT` and `MATRIX_MCP_TOOLS`) |
 | `bridgePluginDir`, `bridgePlugin` | the bridge for `--plugin-dir` (id `mcpl-bridge@inline`) |
 | `claudeConfigDir`, `agentsEnvFile`, `handMemoryMax`, `maxSessions` | see above |
+| `seedsDir` | our seeds (override the repo's by name; `_common.md` there adds rules) |
 | `livenessIgnoreOlderProcesses` | `list stopped`/`delete` check that nothing of the hand still runs and refuse when any process of the agents user is unreadable (upstream). On a host where hands share their uid with the user's own non-dumpable daemons (systemd --user, ssh-agent, gpg-agent) that is always; with `true`, an unreadable process that started before the hand's first launch — it cannot descend from the hand — no longer blocks. Default `false` |
 
 Run as a systemd user unit next to the hands' tmux server ([deploy/](deploy/)):

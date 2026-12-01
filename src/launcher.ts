@@ -30,6 +30,8 @@ export interface LaunchRequest {
   spawnedBy: string;
   roomName: string;
   roomId: string;
+  /** The seed's standing brief, appended to Claude Code's system prompt. */
+  briefFile?: string;
 }
 
 /** A unique, valid unit name for a hand's scope. */
@@ -86,6 +88,7 @@ export function buildCommand(cfg: SpawnerConfig, req: LaunchRequest): string {
     // --resume reuses the id (no --fork-session): one hand, one transcript.
     req.resume ? `--resume ${shq(req.sessionId)}` : `--session-id ${shq(req.sessionId)}`,
     `--model ${shq(req.model)}`,
+    ...(req.briefFile ? [`--append-system-prompt-file ${shq(req.briefFile)}`] : []),
     // Effort is not restored by --resume, so it is passed on every launch.
     ...(req.effort ? [`--effort ${shq(req.effort)}`] : []),
     `"$(cat ${shq(req.seedFile)})"`,

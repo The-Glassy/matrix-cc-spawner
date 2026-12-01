@@ -106,6 +106,8 @@ export interface SpawnerConfig {
    *  where hands share a uid with long-lived non-dumpable daemons (systemd --user, ssh-agent).
    *  Default false: upstream's rule, every unreadable same-uid process blocks. */
   livenessIgnoreOlderProcesses?: boolean;
+  /** Our seeds (standing roles), overriding the repo's seeds/ by name; an `_common.md` here adds rules to every brief. */
+  seedsDir?: string;
   /** Per-hand memory cap: each hand runs in its own systemd user scope with
    *  this MemoryMax (e.g. "4G"). Empty ⇒ no scope. */
   handMemoryMax?: string;
