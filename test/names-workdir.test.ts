@@ -14,7 +14,7 @@ import { Registry } from '../src/registry.js';
 import type { Tmux } from '../src/tmux.js';
 import { TranscriptWatcher } from '../src/transcript-watch.js';
 import { prepareWorkDir, PREPARE_WORKDIR_JS } from '../src/workdir.js';
-import { testConfig, tmp, withHandPanes } from './helpers.js';
+import { fakeProvisioner, homeWhere, tester, testConfig, tmp, withHandPanes } from './helpers.js';
 
 function fixture() {
   const dir = tmp();
@@ -35,12 +35,9 @@ function fixture() {
   launcher.launch = async r => { launches.push(r); return launch(r); };
   const notifier = { postHome: async () => 1, reply: async () => {}, dm: async () => {} } as Notifier;
   const watcher = new TranscriptWatcher(registry, host, withHandPanes(tmux, registry), notifier, cfg, () => 'spawner');
-  const provisioner = {
-    ensure: async (_full: string, short: string) => ({ bot: { userId: 100, email: `${short}-bot@x`, apiKey: 'fake' }, created: true }),
-    subscribe: async () => {}, rename: async () => {}, credsFor: () => ({ email: 'fake@x', key: 'fake', site: 'https://x' }),
-  } as unknown as Provisioner;
-  const actions = new SpawnerActions({ config: cfg, registry, host, tmux, launcher, notifier, watcher, provisioner, groupCheck: async () => false, realm: 'x' });
-  const run = (body: string) => actions.run({ body, cmd: parseCommand(body), where: { kind: 'stream', streamName: 'cc-hands', streamId: 7, topic: 't' }, invoker: { userId: 1, name: 'Tester', kind: 'user' } });
+  const provisioner = fakeProvisioner() as unknown as Provisioner;
+  const actions = new SpawnerActions({ config: cfg, registry, host, tmux, launcher, notifier, watcher, provisioner, realm: 'x' });
+  const run = (body: string) => actions.run({ body, cmd: parseCommand(body), where: homeWhere, invoker: tester });
   return { dir, cfg, host, tmux, registry, watcher, run, launches, cwds };
 }
 
@@ -80,10 +77,19 @@ test('new spawn is empty, private, trusted; revive retains cwd and transcript', 
   assert.equal(statSync(e.workDir!).mode & 0o777, 0o700);
   assert.equal(statSync(e.workDir!).uid, process.getuid!());
   const paths = handPaths(c.cfg.handsDir, e.tmuxSession, e.handDir);
-  const uploadRoot = () => JSON.parse(readFileSync(paths.bridgeConfig, 'utf8')).servers.zulip.transport.env.ZULIP_UPLOAD_ROOTS;
-  assert.equal(uploadRoot(), `work=${e.workDir}`);
-  // The private directory is disjoint, so every descendant (not just zuliprc)
-  // is outside the one exported root. Also check all actual private files.
+  // Matrix has no upload roots: what stays out of the workspace is the hand's
+  // device credentials and E2EE store, which matrix-mcp reads from handDir.
+  const matrixEnv = () => JSON.parse(readFileSync(paths.bridgeConfig, 'utf8')).servers.matrix.transport.env;
+  const credsOutsideWork = () => {
+    for (const key of ['MATRIX_MCP_CONFIG', 'MATRIX_MCP_DATA_DIR', 'MATRIX_MCPL_STATE_DIR']) {
+      assert.ok(matrixEnv()[key].startsWith(paths.dir + sep), key);
+      const rel = relative(e.workDir!, matrixEnv()[key]);
+      assert.ok(isAbsolute(rel) || rel.startsWith(`..${sep}`), key);
+    }
+  };
+  credsOutsideWork();
+  // The private directory is disjoint from the workspace: every descendant
+  // (not just matrix.json) is outside it. Also check all actual private files.
   for (const path of [paths.dir, ...readdirSync(paths.dir, { recursive: true }).map(file => join(paths.dir, String(file)))]) {
     const rel = relative(e.workDir!, path);
     assert.ok(isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`), path);
@@ -98,7 +104,7 @@ test('new spawn is empty, private, trusted; revive retains cwd and transcript', 
   assert.equal(c.launches[1].sessionId, e.sessionId);
   assert.deepEqual(c.cwds, [e.workDir, e.workDir]);
   assert.deepEqual(readdirSync(e.workDir!), ['.cc-spawner-owner']);
-  assert.equal(uploadRoot(), `work=${e.workDir}`, 'revival exports prior.workDir, not the current workRoot');
+  credsOutsideWork(); // revival keeps prior.workDir, not the current workRoot
 });
 
 test('workspace preparation completes before bridge config is written and used at launch', async t => {
@@ -113,9 +119,9 @@ test('workspace preparation completes before bridge config is written and used a
   const write = c.host.writeFile.bind(c.host);
   t.mock.method(c.host, 'writeFile', async (...args: Parameters<LocalHost['writeFile']>) => {
     if (args[0].endsWith('/mcpl-bridge.json')) {
-      const root = JSON.parse(args[1]).servers.zulip.transport.env.ZULIP_UPLOAD_ROOTS;
-      assert.equal(root, `work=${c.registry.all()[0].workDir}`);
-      assert.ok(statSync(root.slice('work='.length)).isDirectory());
+      const env = JSON.parse(args[1]).servers.matrix.transport.env;
+      assert.equal(env.MATRIX_MCP_CONFIG, join(c.registry.all()[0].handDir, 'matrix.json'));
+      assert.ok(statSync(c.registry.all()[0].workDir!).isDirectory());
       assert.deepEqual(events, ['prepared']);
       events.push('bridge');
     }
@@ -127,7 +133,8 @@ test('workspace preparation completes before bridge config is written and used a
     assert.ok(statSync(args[1]).isDirectory());
     const paths = handPaths(c.cfg.handsDir, args[0]);
     const bridge = JSON.parse(readFileSync(paths.bridgeConfig, 'utf8'));
-    assert.equal(bridge.servers.zulip.transport.env.ZULIP_UPLOAD_ROOTS, `work=${args[1]}`);
+    assert.equal(bridge.servers.matrix.transport.env.MATRIX_MCP_CONFIG, paths.matrixConfig);
+    assert.equal(c.registry.all()[0].workDir, args[1]);
     events.push('launch');
     return newSession(...args);
   });
@@ -162,14 +169,14 @@ test('legacy registry round-trip and revival preserve identity, arbitrary handDi
   const revived = c.registry.all()[1];
   assert.equal(revived.handDir, e.handDir);
   assert.equal(revived.personaName, e.personaName, 'same model/effort must not rename a legacy bot');
-  assert.equal(revived.botEmail, e.botEmail);
+  assert.equal(revived.botUserId, e.botUserId);
   assert.equal(revived.tmuxSession, e.tmuxSession);
   assert.equal(c.cwds[1], c.cfg.projectDir);
   assert.equal(c.launches[1].resume, true);
   assert.equal(c.launches[1].sessionId, e.sessionId);
   assert.equal(c.registry.findAlive(revived.personaName), revived);
   const bridge = JSON.parse(readFileSync(join(revived.handDir, 'mcpl-bridge.json'), 'utf8'));
-  assert.equal(Object.hasOwn(bridge.servers.zulip.transport.env, 'ZULIP_UPLOAD_ROOTS'), false);
+  assert.equal(bridge.servers.matrix.transport.env.MATRIX_MCP_CONFIG, join(revived.handDir, 'matrix.json'), 'arbitrary legacy handDir keeps its own credentials');
 });
 
 test('unmarked bracket persona cannot be hijacked', async () => {
@@ -231,16 +238,18 @@ test('new identity never adopts an existing workspace or unregistered legacy bot
   assert.match((await c.run('spawn opus-5-5 name=old')).content, /failed/);
   assert.equal(c.launches.length, 0, 'retry must not adopt the pre-existing directory either');
   assert.equal(readFileSync(join(path, 'keep'), 'utf8'), 'keep');
-  let creates = 0;
+  // An existing Matrix user of the namespace (no registry history) is reused,
+  // never reported as created: no spawner provenance is claimed for it.
+  const names: [string, string][] = [];
   const api = {
-    ownedBots: async () => [{ username: 'cc-opus-5-5-old-bot@x', api_key: 'fake' }],
-    user: async () => ({ user: { user_id: 1, email: 'cc-opus-5-5-old-bot@x', full_name: 'Claude-Code-opus-5-5-old' } }),
-    createBot: async () => { creates++; },
+    userId: (local: string) => `@${local}:test`,
+    register: async () => false,
+    displayName: async () => 'something else',
+    setDisplayName: async (userId: string, name: string) => { names.push([userId, name]); },
   };
-  const p = new Provisioner(api as unknown as ConstructorParameters<typeof Provisioner>[0]);
-  await assert.rejects(p.ensure('[cc-opus-5-5] old', 'cc-opus-5-5-old', true), /collision/);
-  assert.equal(creates, 0);
-  assert.equal((await p.ensure('Claude-Code-opus-5-5-old', 'cc-opus-5-5-old')).created, false);
+  const p = new Provisioner(api as unknown as ConstructorParameters<typeof Provisioner>[0], '@cc-spawner:test');
+  assert.deepEqual(await p.ensure('CC opus-5-5 old', 'cc-old'), { bot: { userId: '@cc-old:test' }, created: false });
+  assert.deepEqual(names, [['@cc-old:test', 'CC opus-5-5 old']]);
 });
 
 
@@ -271,7 +280,7 @@ test('first trust failure stays fail-closed after JSON repair; manual empty-dir 
   assert.match((await c.run('spawn opus-5-5 name=retry')).content, /Spawned/);
   const recovered = c.registry.findAlive('retry')!;
   assert.equal(recovered.workDir, workDir);
-  assert.equal(recovered.botEmail, first.botEmail);
+  assert.equal(recovered.botUserId, first.botUserId);
   assert.equal(recovered.workDirReady, true);
   assert.equal(c.launches.length, 1);
   assert.deepEqual(readdirSync(workDir), ['.cc-spawner-owner']);
@@ -343,5 +352,5 @@ test('failed hand-file write does not establish directory provenance', async () 
   const exec = c.host.exec.bind(c.host);
   c.host.exec = async (cmd, args, opts) => args[1] === HAND_PROCESSES_JS ? { stdout: 'false' } : exec(cmd, args, opts);
   assert.match((await c.run('delete scout confirm')).content, /Deleted.*kept: not created by this hand/s);
-  assert.ok(readFileSync(join(e.handDir, 'zuliprc'), 'utf8'));
+  assert.ok(readFileSync(join(e.handDir, 'matrix.json'), 'utf8'));
 });

@@ -111,7 +111,7 @@ export function headerSafe(v: string): string {
 const DEV_CHANNELS_RE = /Loading development channels|local development/i;
 const API_KEY_RE = /Do you want to use this API key\?/i;
 const BYPASS_RE = /Bypass Permissions mode/i;
-const TRUST_RE = /Do you trust the files in this folder|Is this a project you created or one you trust/i;
+const TRUST_RE = /Do you trust the files in this folder|Is this a project you created or one you trust|Yes, I trust this folder/i;
 const READY_RE = /bypass permissions on|\? for shortcuts/i;
 // First interactive run of a config dir: the theme picker, then the security
 // notes. Neither is a consent (the bypass-permissions one is, and stays a person's).

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { modelSlug, parseCommand, resolveModel, stripMentions, effortError, modelCapability, modelsListing, MODEL_ALIASES, USAGE } from '../src/commands.js';
-import { startsWithMention } from '../src/control.js';
 
 test('spawn resolves explicit model aliases and options', () => {
   assert.deepEqual(parseCommand('spawn opus-5-5 name=scout effort=high'), {
@@ -121,17 +120,6 @@ test('stripMentions removes leading Zulip mentions only', () => {
   assert.equal(stripMentions('list @**CC Spawner**'), 'list @**CC Spawner**');
 });
 
-test('a stream command must start with the spawner mention', () => {
-  assert.ok(startsWithMention('@**CC Spawner** list', 'CC Spawner', 42));
-  assert.ok(startsWithMention('@**cc spawner|42** list', 'CC Spawner', 42));
-  assert.ok(!startsWithMention('    @**CC Spawner** list', 'CC Spawner', 42), 'indented = code block');
-  assert.ok(startsWithMention('@**Renamed|42** list', 'CC Spawner', 42));
-  assert.ok(!startsWithMention('please @**CC Spawner** stop scout', 'CC Spawner', 42));
-  assert.ok(!startsWithMention('@_**CC Spawner** list', 'CC Spawner', 42), 'silent mentions do not count');
-  assert.ok(!startsWithMention('```quote\n@**CC Spawner** stop scout\n```', 'CC Spawner', 42));
-  assert.ok(!startsWithMention('@**CC Spawner Two** list', 'CC Spawner', 42));
-});
-
 test('modelSlug keeps names short and stable', () => {
   assert.equal(modelSlug('claude-opus-5-5'), 'opus-5-5');
   assert.equal(modelSlug('global.anthropic.claude-sonnet-4-5-20250929'), 'sonnet-4-5');
@@ -140,7 +128,7 @@ test('modelSlug keeps names short and stable', () => {
 test('models and help models parse with fixed arity; help documents Codex', () => {
   for (const text of ['models', 'help models', 'HELP MODELS']) assert.deepEqual(parseCommand(text), { kind: 'models' });
   for (const text of ['models extra', 'help models extra']) assert.equal(parseCommand(text).kind, 'help');
-  for (const text of ['gpt-*', 'engine=codex|claude', '[cx-<model>] <name>', 'Codex efforts:', 'minimal', 'xhigh', 'max', 'ultra', 'models']) assert.ok(USAGE.includes(text), text);
+  for (const text of ['gpt-*', 'engine=codex|claude', 'Codex <name>', '@cc-cx-<name>', 'Codex efforts:', 'minimal', 'xhigh', 'max', 'ultra', 'models']) assert.ok(USAGE.includes(text), text);
 });
 
 const capabilityCases: [string, string[]][] = [
@@ -248,9 +236,9 @@ test('legacy confirmation and stopped filters are explicit and composable', () =
   assert.deepEqual(parseCommand('delete scout confirm force-legacy'), { kind: 'delete', target: 'scout', confirm: true, forceLegacy: true, legacyToken: undefined });
   assert.deepEqual(parseCommand('delete scout confirm force-legacy abc'), { kind: 'delete', target: 'scout', confirm: true, forceLegacy: true, legacyToken: 'abc' });
   assert.deepEqual(parseCommand('list stopped mine by size'), { kind: 'list', stopped: true, creator: 'mine', bySize: true });
-  assert.deepEqual(parseCommand('list stopped by size by=9'), { kind: 'list', stopped: true, bySize: true, creator: 9 });
+  assert.deepEqual(parseCommand('list stopped by size by=@mk:smartie.team'), { kind: 'list', stopped: true, bySize: true, creator: '@mk:smartie.team' });
   assert.deepEqual(parseCommand('list stopped by=unknown'), { kind: 'list', stopped: true, creator: 'unknown' });
-  for (const text of ['delete scout force-legacy abc', 'delete scout confirm force-legacy abc please', 'rename a b force-legacy', 'list stopped mine by=9', 'list stopped by=size', 'list stopped by=0']) {
+  for (const text of ['delete scout force-legacy abc', 'delete scout confirm force-legacy abc please', 'rename a b force-legacy', 'list stopped mine by=@mk:smartie.team', 'list stopped by=size', 'list stopped by=9', 'list stopped by=mk']) {
     assert.equal(parseCommand(text).kind, 'help');
   }
 });

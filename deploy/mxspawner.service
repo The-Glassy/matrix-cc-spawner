@@ -1,0 +1,18 @@
+# ~/.config/systemd/user/mxspawner.service — the spawner as a user unit (enable linger for its user).
+# Hands run in their own scopes in the tmux server of mxspawner-tmux.service: restarting this never stops a hand.
+[Unit]
+Description=Matrix CC spawner
+After=mxspawner-tmux.service
+Wants=mxspawner-tmux.service
+
+[Service]
+WorkingDirectory=%h/.local/opt/mxspawner/spawner
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CC_SPAWNER_STATE_DIR=%h/.mxspawner
+ExecStart=/usr/local/bin/node %h/.local/opt/mxspawner/spawner/dist/src/main.js
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

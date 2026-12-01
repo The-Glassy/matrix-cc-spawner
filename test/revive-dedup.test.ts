@@ -5,18 +5,25 @@ import { join } from 'node:path';
 import { CodexWake } from '../src/codex-wake.js';
 import { buildResumePrompt, buildSeedPrompt } from '../src/handfiles.js';
 import { Registry, type BotEntry } from '../src/registry.js';
-import type { ZulipMessage } from '../src/zulip.js';
-import { tmp } from './helpers.js';
+import type { IncomingMessage } from '../src/mcpl-client.js';
+import { HOME_ROOM, homeWhere, tester, tmp } from './helpers.js';
+
+const HAND = '@cc-cx-test:test';
+/** A home-room message mentioning the hand; its server time doubles as its order (Zulip's id). */
+const message = (id: number, mentioned = true): IncomingMessage => ({ channelId: `matrix:${HOME_ROOM.roomId}`, messageId: `$m${id}`,
+  roomId: HOME_ROOM.roomId, sender: tester.userId, senderName: 'Tester', body: String(id), timestampMs: id,
+  mentionedUserIds: mentioned ? [HAND] : [], isPrivate: false, undecryptable: false, tags: [] });
+const device = { homeserver: 'https://offline.invalid', user_id: HAND, device_id: 'HANDTEST', access_token: 'fake' };
 
 test('baseline reproduction: resume backscroll and live wake overlap', async () => {
   const registry = new Registry(join(tmp(), 'registry.json'));
-  const e = { engine: 'codex', status: 'alive', streamId: 7, streamName: 'home', topic: 'topic', botUserId: 42, sessionId: 'id' } as BotEntry;
+  const e = { engine: 'codex', status: 'alive', ...HOME_ROOM, botUserId: HAND, sessionId: 'id' } as BotEntry;
   registry.add(e);
-  const m = { id: 11, type: 'stream', stream_id: 7, subject: 'topic', sender_id: 1, sender_full_name: 'Tester', content: 'question', flags: ['mentioned'] } as ZulipMessage;
-  const seed = buildResumePrompt({ personaName: 'hand', streamName: 'home', topic: 'topic', realm: 'offline' });
+  const m = { ...message(11), body: 'question' };
+  const seed = buildResumePrompt({ personaName: 'hand', userId: HAND, ...HOME_ROOM, realm: 'offline' });
   const deliveries: string[] = [];
   const wake = new CodexWake(registry, { async postHome() { return 1; }, async reply() {}, async dm() {} },
-    async () => m, async () => { deliveries.push('queue'); }, async () => {});
+    () => 'Codex test', async () => { deliveries.push('queue'); }, async () => {});
   wake.onMessage(m);
   // Deterministic fake reader follows the unbounded production resume instruction.
   assert.match(seed, /catch up on the recent backscroll/);
@@ -45,15 +52,13 @@ for (const resume of [false, true]) test(`${resume ? 'revive' : 'fresh'} product
     ? { stdout: '12345678-1234-1234-1234-123456789abc', stderr: '' }
     : realExec(file, args, opts);
   if (resume) registry.add({ suffix: 'test', personaName: '[cx-gpt-5] test', nameScheme: 'bracket-v1',
-    engine: 'codex', model: 'gpt-5', botUserId: 42, status: 'reaped', streamId: 7,
+    engine: 'codex', model: 'gpt-5', botUserId: HAND, status: 'reaped', ...HOME_ROOM,
     sessionId: '12345678-1234-1234-1234-123456789abc', tmuxSession: 'cx-gpt-5-test',
-    handDir: join(dir, 'prior'), topic: 'topic', streamName: 'cc-hands',
+    handDir: join(dir, 'prior'),
   } as BotEntry);
-  const message = (id: number) => ({ id, type: 'stream', stream_id: 7, subject: 'topic',
-    sender_id: 1, sender_full_name: 'Tester', content: String(id), flags: ['mentioned'] } as ZulipMessage);
   const queued: number[] = [];
   const notifier = { async postHome() { return 1; }, async reply() {}, async dm() {} };
-  const wake = new CodexWake(registry, notifier, async (_e, id) => message(id),
+  const wake = new CodexWake(registry, notifier, () => 'Codex test',
     async (e, text) => { assert.equal(e.status, 'alive'); assert.ok(e.sessionId); queued.push(Number(text.split('\n').at(-1))); }, async () => {});
   let running = false;
   let seed = '';
@@ -71,23 +76,24 @@ for (const resume of [false, true]) test(`${resume ? 'revive' : 'fresh'} product
   } as unknown as Tmux;
   const actions = new SpawnerActions({ config, registry, host, tmux, notifier,
     launcher: {} as ClaudeLauncher, watcher: {} as TranscriptWatcher,
-    provisioner: { async ensure() { return { bot: { userId: 42, email: 'hand@example.org', apiKey: 'fake' }, created: !resume }; },
-      async subscribe() {}, credsFor() { return { email: 'hand@example.org', key: 'fake', site: 'offline' }; },
+    provisioner: { async ensure() { return { bot: { userId: HAND }, created: !resume }; },
+      async subscribe() {}, async credentials() { return device; },
     } as unknown as Provisioner,
-    groupCheck: async () => false, realm: 'offline', codexWake: wake,
+    realm: 'offline', codexWake: wake,
     codexBoundary: async () => { wake.onMessage(message(10)); return 10; },
   });
   const result = await actions.run({ cmd: parseCommand('spawn gpt-5 name=test'), body: '',
-    where: { kind: 'stream', streamId: 7, streamName: 'cc-hands', topic: 'topic' },
-    invoker: { kind: 'user', userId: 1, name: 'Tester' } });
+    where: homeWhere, invoker: tester });
   assert.match(result.content, resume ? /Revived/ : /Spawned/);
   await wake.drain();
   assert.deepEqual(queued, [11]);
-  assert.match(seed, /Catch-up boundary: message id <= 10/);
+  // The boundary is server time: message "10" was sent at epoch ms 10.
+  assert.ok(seed.includes(`Catch-up boundary: messages sent at or before ${new Date(10).toISOString()}.`));
   assert.match(seed, /only still-unanswered mentions/);
-  assert.ok(seed.includes("When answering a message found during catch-up, @-mention its sender using Zulip @**Name** syntax (replace Name with the sender's full name), just as for live mentions, so they receive a mention notification."));
+  assert.ok(seed.includes('When answering a message, mention its sender that way so they are notified.'));
+  assert.ok(seed.includes('put their Matrix id'));
   assert.match(seed, /do not repeat answers already in your earlier conversation or backscroll/);
-  assert.match(seed, /Messages with id > 10 belong exclusively to the spawner wake queue/);
+  assert.match(seed, /Messages after the boundary belong exclusively to the spawner's wake queue/);
   // Fake reader obeys the seed contract: pre-stop answered 8 is context;
   // unanswered pre-stop 9 and downtime/startup 10 are catch-up-owned.
   const backscroll = [8, 9, 10, 11].filter((id) => id <= 10 && id !== 8);
@@ -102,30 +108,31 @@ for (const resume of [false, true]) test(`${resume ? 'revive' : 'fresh'} product
 
 test('failed startup releases buffered intake without queueing; Claude is excluded', async () => {
   const registry = new Registry(join(tmp(), 'registry.json'));
-  const e = { engine: 'codex', status: 'provisioning', streamId: 7, topic: 'topic' } as BotEntry;
+  const e = { engine: 'codex', status: 'provisioning', ...HOME_ROOM, botUserId: HAND } as BotEntry;
   const claude = { ...e, engine: 'claude', status: 'alive' } as BotEntry;
   registry.add(e); registry.add(claude);
   let reads = 0;
+  // Addressing is decided after startup: the display-name lookup counts those decisions.
   const wake = new CodexWake(registry, { async postHome() { return 1; }, async reply() {}, async dm() {} },
-    async () => { reads++; return undefined; }, async () => { assert.fail('must not queue'); }, async () => {});
-  wake.onMessage({ id: 11, type: 'stream', stream_id: 7, subject: 'topic', sender_id: 1 } as ZulipMessage);
+    () => { reads++; return undefined; }, async () => { assert.fail('must not queue'); }, async () => {});
+  wake.onMessage(message(11));
   registry.update(e, { status: 'failed' });
   wake.ready(e);
   await wake.drain();
   assert.equal(reads, 0);
 });
 
-test('Claude seed and resume prompts remain byte-identical to pre-ADD1', () => {
-  const ctx = { personaName: 'hand', streamName: 'home', topic: 'topic', realm: 'offline' };
-  // SHA-256 snapshots captured at 67bca6e before the Codex-only prompt change.
+test('Claude seed and resume prompts stay byte-identical (Matrix snapshots) and carry no Codex catch-up rule', () => {
+  const ctx = { personaName: 'hand', userId: '@cc-hand:test', roomName: 'home', roomId: '!home:test', realm: 'offline' };
+  // SHA-256 snapshots of the Matrix prompts (the Zulip ones of 67bca6e no longer apply).
   const cases = [
-    [buildSeedPrompt(ctx), '0ed68e47856b24fbbf6104e593dd1435f0039530246f3e3d0eb26b1e0374ab7c'],
-    [buildResumePrompt(ctx), '0e517c9b1a9b8f75206c66f976ddea1a016702100584beaae0a6d0e278523491'],
-    [buildResumePrompt({ ...ctx, awaySince: 'yesterday' }), 'cb27128cf867201544a27bc719ea28a0c550bfa9f67a305c80e55dfc2fca66ae'],
+    [buildSeedPrompt(ctx), 'c74d6caf1624647ca1792c5e2028c21f1bb4c421dbfb00f126056d45f1d643f6'],
+    [buildResumePrompt(ctx), 'cbf0d0026815ff726a162acf00e540fc04162c8ec61f341c56909dcab0fee587'],
+    [buildResumePrompt({ ...ctx, awaySince: 'yesterday' }), '65a3d1033a7d12536f0b883cdd4a101c492974cfd10edab7f823cc5d10b88eb1'],
   ];
   for (const [prompt, hash] of cases) {
     assert.equal(createHash('sha256').update(prompt).digest('hex'), hash);
-    assert.ok(!prompt.includes('When answering a message found during catch-up'));
+    assert.ok(!prompt.includes('Catch-up boundary') && !prompt.includes('wake queue'));
   }
 });
 
@@ -142,9 +149,9 @@ for (const [label, boundary] of [
   const config = testConfig(dir);
   const registry = new Registry(join(dir, 'registry.json'));
   registry.add({ suffix: 'test', personaName: '[cx-gpt-5] test', nameScheme: 'bracket-v1',
-    engine: 'codex', model: 'gpt-5', botUserId: 42, status: 'reaped', streamId: 7,
+    engine: 'codex', model: 'gpt-5', botUserId: HAND, status: 'reaped', ...HOME_ROOM,
     sessionId: '12345678-1234-1234-1234-123456789abc', tmuxSession: 'cx-gpt-5-test',
-    handDir: join(dir, 'prior'), topic: 'topic', streamName: 'cc-hands',
+    handDir: join(dir, 'prior'),
   } as BotEntry);
   const notifier = { async postHome() { return 1; }, async reply() {}, async dm() {} };
   let reads = 0;
@@ -152,7 +159,7 @@ for (const [label, boundary] of [
   let releases = 0;
   let running = false;
   const wake = new CodexWake(registry, notifier,
-    async () => { reads++; return undefined; },
+    () => { reads++; return undefined; },
     async () => { assert.fail('failed revive must not queue'); }, async () => {});
   const ready = wake.ready.bind(wake);
   const releasedStatuses: string[] = [];
@@ -170,20 +177,19 @@ for (const [label, boundary] of [
       async ensure() {
         // Intake really waits while the action is provisioning, even if the
         // boundary callback is absent. drain() below detects a leaked waiter.
-        wake.onMessage({ id: 11, type: 'stream', stream_id: 7, subject: 'topic', sender_id: 1 } as ZulipMessage);
+        wake.onMessage(message(11));
         await Promise.resolve();
-        return { bot: { userId: 42, email: 'hand@example.org', apiKey: 'fake' }, created: false };
+        return { bot: { userId: HAND }, created: false };
       },
       async subscribe() {},
-      credsFor() { return { email: 'hand@example.org', key: 'fake', site: 'offline' }; },
+      async credentials() { return device; },
     } as unknown as Provisioner,
-    groupCheck: async () => false, realm: 'offline', codexWake: wake,
+    realm: 'offline', codexWake: wake,
     // Invalid external values deliberately exercise the runtime guard.
     codexBoundary: boundary as (() => Promise<number>) | undefined,
   });
   const result = await actions.run({ cmd: parseCommand('spawn gpt-5 name=test'), body: '',
-    where: { kind: 'stream', streamId: 7, streamName: 'cc-hands', topic: 'topic' },
-    invoker: { kind: 'user', userId: 1, name: 'Tester' } });
+    where: homeWhere, invoker: tester });
   assert.match(result.content, valid ? /Revived/ : /Codex launch failed/);
   assert.equal(launches, valid ? 1 : 0);
   const persisted = new Registry(join(dir, 'registry.json'));

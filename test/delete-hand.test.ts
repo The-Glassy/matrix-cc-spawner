@@ -17,17 +17,26 @@ import { Registry, type BotEntry } from '../src/registry.js';
 import { Tmux } from '../src/tmux.js';
 import { testConfig, tmp } from './helpers.js';
 
-const home: Where = { kind: 'stream', streamName: 'cc-hands', streamId: 7, topic: 'invocation' };
-function fixture(overrides: Parameters<typeof testConfig>[1] = {}) {
+/** People by number (the upstream tests' Zulip user ids), as Matrix ids. */
+const U = (n: number) => `@u${n}:test`;
+/** The hands' Matrix users. */
+const B42 = '@cc-scout:test';
+const B43 = '@cc-other:test';
+const home: Where = { kind: 'room', roomId: '!invocation:test', roomName: 'invocation' };
+type Overrides = Omit<Parameters<typeof testConfig>[1] & object, 'ownerUserId' | 'adminUserIds'> & { ownerUserId?: number | null; adminUserIds?: number[] };
+function fixture(overrides: Overrides = {}) {
   const dir = tmp();
-  const config = testConfig(dir, { allowedUsers: [1, 2, 9], allowedStreams: ['*'], ownerUserId: 9, ...overrides });
+  const { ownerUserId, adminUserIds, ...rest } = { ownerUserId: 9 as number | null | undefined, ...overrides };
+  const config = testConfig(dir, { allowedUsers: [U(1), U(2), U(9)], allowedRooms: ['*'], ...rest,
+    ownerUserId: typeof ownerUserId === 'number' ? U(ownerUserId) : ownerUserId,
+    ...(adminUserIds !== undefined ? { adminUserIds: adminUserIds.map(U) } : {}) });
   mkdirSync(config.handsDir, { recursive: true });
   const workRoot = config.workRoot ?? join(config.projectDir, 'hands');
   mkdirSync(workRoot, { recursive: true });
   const registryFile = join(dir, 'registry.json');
   const registry = new Registry(registryFile);
   const state = { tmux: false, process: false, failTmux: false, failProcess: false, failBot: false, failRemove: false };
-  const deactivated: number[] = [];
+  const deactivated: string[] = [];
   const tmux = { async otherPaneRoots() { return []; }, async hasSession() { if (state.failTmux) throw Error('unavailable'); return state.tmux; } } as Tmux;
   const local = new LocalHost();
   const host = {
@@ -40,18 +49,17 @@ function fixture(overrides: Parameters<typeof testConfig>[1] = {}) {
       return local.exec(cmd, args);
     },
   } as AgentHost;
-  const provisioner = { async deactivate(id: number) { deactivated.push(id); if (state.failBot) throw Error('offline failure'); } };
-  const actions = new SpawnerActions({ config, registry, host, tmux, provisioner,
-    groupCheck: async () => false } as unknown as ActionDeps);
+  const provisioner = { async deactivate(id: string) { deactivated.push(id); if (state.failBot) throw Error('offline failure'); } };
+  const actions = new SpawnerActions({ config, registry, host, tmux, provisioner } as unknown as ActionDeps);
   const run = (body: string, userId = 1, where = home) => actions.run({ body, cmd: parseCommand(body), where,
-    invoker: { kind: 'user', userId, name: `User ${userId}` } });
+    invoker: { kind: 'user', userId: U(userId), name: `User ${userId}` } });
   function add(patch: Partial<BotEntry> = {}) {
     const entry: BotEntry = {
       suffix: 'scout', friendlyName: 'Pathfinder', nameAliases: ['old-name'], personaName: '[cc-opus-5-5] Pathfinder',
-      botUserId: 42, botEmail: 'scout-bot@offline', botCreatedBySpawner: true, tmuxSession: 'cc-scout',
+      botUserId: B42, botCreatedBySpawner: true, tmuxSession: 'cc-scout',
       handDir: join(config.handsDir, 'cc-scout'), workDir: join(workRoot, 'cc-scout'),
-      streamName: 'cc-hands', streamId: 7, topic: 'home topic', model: 'claude-opus-5-5',
-      sessionId: 'session-id', spawnedBy: { userId: 1, username: 'Creator' },
+      roomName: 'cc-hands', roomId: '!home:test', model: 'claude-opus-5-5',
+      sessionId: 'session-id', spawnedBy: { userId: U(1), username: 'Creator' },
       spawnedAt: '2026-11-10T00:00:00Z', lastActivity: '2026-11-11T01:02:03Z',
       status: 'reaped', seedFile: 'unused', workDirReady: true, handDirReady: true, ...patch,
     };
@@ -85,7 +93,7 @@ for (const strict of [false, true]) for (const user of [1, 9]) test(`delete: ${u
   const result = await f.run('delete scout confirm', user);
   assert.match(result.content, /Deleted/); assert.equal(result.private, undefined);
   assert.equal(existsSync(e.handDir), false); assert.equal(existsSync(e.workDir!), false);
-  assert.equal(f.registry.all().length, 0); assert.deepEqual(f.deactivated, [42]);
+  assert.equal(f.registry.all().length, 0); assert.deepEqual(f.deactivated, [B42]);
   const persisted = new Registry(f.registryFile); persisted.load(); assert.deepEqual(persisted.all(), []);
 });
 
@@ -109,12 +117,12 @@ test('delete: creator can delete with no owner configured', async () => {
   const f = fixture({ ownerUserId: undefined }); f.add(); assert.match((await f.run('delete scout confirm')).content, /Deleted/);
 });
 
-for (const target of ['scout', 'old-name', 'Pathfinder', '[cc-opus-5-5] Pathfinder', '@**[cc-opus-5-5] Pathfinder**', 'cc-scout', 'scout-bot@offline']) test(`delete dry-run resolves ${target} and changes nothing`, async () => {
+for (const target of ['scout', 'old-name', 'Pathfinder', '[cc-opus-5-5] Pathfinder', 'cc-scout', B42]) test(`delete dry-run resolves ${target} and changes nothing`, async () => {
   const f = fixture(); const e = f.add(); const before = readFileSync(f.registryFile, 'utf8');
   const result = await f.run(`delete ${target}`);
   assert.match(result.content, /Dry-run/); assert.match(result.content, /all 1 entry\/entries/);
   assert.ok(result.content.includes(e.handDir)); assert.ok(result.content.includes(e.workDir!));
-  assert.match(result.content, /Bot deactivation: user 42/); assert.match(result.content, /Nothing changed/);
+  assert.match(result.content, /Matrix user retired \(leaves its rooms, every device logged out\): @cc-scout:test/); assert.match(result.content, /Nothing changed/);
   assert.equal(result.private, undefined); f.unchanged(e, before);
 });
 
@@ -153,26 +161,26 @@ for (const kind of ['handDir', 'workDir'] as const) for (const attack of ['escap
 test('delete: full historical cleanup, unique bots, unrelated hand kept, idempotent', async () => {
   const f = fixture(); const first = f.add();
   const second = f.add({ handDir: join(f.config.handsDir, 'old-files'), workDir: join(f.dir, 'hands', 'old-work'), botCreatedBySpawner: false });
-  const other = f.add({ suffix: 'other', friendlyName: 'Other', nameAliases: [], personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: 43,
+  const other = f.add({ suffix: 'other', friendlyName: 'Other', nameAliases: [], personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: B43,
     handDir: join(f.config.handsDir, 'cc-other'), workDir: join(f.dir, 'hands', 'cc-other') });
   assert.match((await f.run('delete scout')).content, /all 2 entry\/entries/);
   assert.match((await f.run('delete scout confirm')).content, /Deleted/);
   for (const e of [first, second]) { assert.equal(existsSync(e.handDir), false); assert.equal(existsSync(e.workDir!), false); }
-  assert.deepEqual(f.registry.all(), [other]); assert.ok(existsSync(other.handDir)); assert.deepEqual(f.deactivated, [42]);
+  assert.deepEqual(f.registry.all(), [other]); assert.ok(existsSync(other.handDir)); assert.deepEqual(f.deactivated, [B42]);
   for (const body of ['delete scout', 'delete scout confirm']) assert.match((await f.run(body)).content, /not found/);
-  assert.deepEqual(f.deactivated, [42]);
+  assert.deepEqual(f.deactivated, [B42]);
 });
 
 for (const provenance of [undefined, false]) test(`delete: bot without positive provenance (${provenance}) kept`, async () => {
   const f = fixture(); f.add({ botCreatedBySpawner: provenance });
-  assert.match((await f.run('delete scout confirm')).content, /no recorded spawner-created bot; existing bot kept/);
+  assert.match((await f.run('delete scout confirm')).content, /no recorded spawner-created user; existing user kept/);
   assert.deepEqual(f.deactivated, []);
 });
 
 test('delete: bot deactivation failure still finishes local cleanup and warns', async () => {
   const f = fixture(); const e = f.add(); f.state.failBot = true;
   const result = await f.run('delete scout confirm');
-  assert.match(result.content, /deactivation failed; local cleanup still completed/);
+  assert.match(result.content, /Retiring @cc-scout:test failed; local cleanup still completed/);
   assert.equal(existsSync(e.handDir), false); assert.equal(existsSync(e.workDir!), false); assert.deepEqual(f.registry.all(), []);
   assert.match((await f.run('delete scout confirm')).content, /not found/);
 });
@@ -196,9 +204,9 @@ test('delete: ambiguous names, wrong mention id and normal authorization refuse'
 });
 
 test('delete: shared paths and shared bots are refused', async () => {
-  const f = fixture(); const e = f.add(); const other = f.add({ suffix: 'other', friendlyName: 'Other', nameAliases: [], personaName: 'Other', tmuxSession: 'other', botUserId: 43 });
+  const f = fixture(); const e = f.add(); const other = f.add({ suffix: 'other', friendlyName: 'Other', nameAliases: [], personaName: 'Other', tmuxSession: 'other', botUserId: B43 });
   assert.match((await f.run('delete cc-scout confirm')).content, /directory is shared/);
-  f.registry.update(other, { handDir: join(f.config.handsDir, 'other'), workDir: join(f.config.workRoot ?? join(f.config.projectDir, 'hands'), 'other'), botUserId: 42 });
+  f.registry.update(other, { handDir: join(f.config.handsDir, 'other'), workDir: join(f.config.workRoot ?? join(f.config.projectDir, 'hands'), 'other'), botUserId: B42 });
   assert.match((await f.run('delete cc-scout confirm')).content, /bot is shared/); assert.ok(existsSync(e.handDir));
 });
 
@@ -213,10 +221,10 @@ test('list stopped: latest identity once, creator/name/home/activity; running li
   const f = fixture(); f.add(); f.add({ lastActivity: new Date(Date.now() - 2 * 86400_000).toISOString() });
   f.add({ tmuxSession: 'cc-live', suffix: 'live', personaName: 'Live', friendlyName: 'Live', status: 'alive' });
   let result = await f.run('list stopped');
-  assert.match(result.content, /1 stopped hand/); assert.match(result.content, /\*\*Pathfinder\*\*.*#\*\*cc-hands>home topic\*\*.*\d+ d ago.*Creator/);
+  assert.match(result.content, /1 stopped hand/); assert.match(result.content, /\*\*Pathfinder\*\*.*\[cc-hands\]\(https:\/\/matrix\.to\/#\/!home%3Atest\).*\d+ d ago.*Creator/);
   assert.equal(result.content.includes('Live'), false); assert.equal(result.private, undefined);
   result = await f.run('list'); assert.match(result.content, /Live/); assert.equal(result.content.includes('Pathfinder'), false);
-  result = await f.run('list stopped', 1, { kind: 'dm', userIds: [1] }); assert.equal(result.private, undefined); assert.match(result.content, /1 stopped hand/);
+  result = await f.run('list stopped', 1, { kind: 'dm', roomId: '!dm:test', userIds: [U(1)] }); assert.equal(result.private, undefined); assert.match(result.content, /1 stopped hand/);
 });
 
 test('list stopped: absent creator/activity, id fallback, no stopped hands and failed liveness', async () => {
@@ -224,8 +232,8 @@ test('list stopped: absent creator/activity, id fallback, no stopped hands and f
   f.add({ spawnedBy: undefined, lastActivity: undefined as unknown as string });
   assert.match((await f.run('list stopped')).content, /activity unknown \| unknown \|/);
   assert.equal((await f.run('list stopped')).content.includes('last activity'), false);
-  f.registry.update(f.registry.all()[0], { spawnedBy: { userId: 123, username: '' } });
-  assert.match((await f.run('list stopped')).content, /\| 123 \|/);
+  f.registry.update(f.registry.all()[0], { spawnedBy: { userId: U(123), username: '' } });
+  assert.match((await f.run('list stopped')).content, /\| &#64;u123&#58;test \|/);
   f.state.process = true; assert.equal((await f.run('list stopped')).content, 'No stopped hands.');
   f.state.process = false; f.state.failProcess = true; assert.match((await f.run('list stopped')).content, /Could not verify stopped/);
 });
@@ -345,7 +353,7 @@ test('delete: fd-anchored removal refuses a link swapped after lstat, without to
 });
 
 test('delete: failed provisioning with no bot is locally deletable by owner', async () => {
-  const f = fixture(); const e = f.add({ status: 'failed', spawnedBy: undefined, botUserId: 0, botEmail: '', botCreatedBySpawner: undefined });
+  const f = fixture(); const e = f.add({ status: 'failed', spawnedBy: undefined, botUserId: '', botCreatedBySpawner: undefined });
   assert.match((await f.run('delete scout confirm', 9)).content, /Deleted/);
   assert.equal(existsSync(e.handDir), false); assert.deepEqual(f.deactivated, []);
 });
@@ -804,11 +812,11 @@ test('force legacy requires owner and separate single-use preview; deletes real 
   const f = fixture(); const e = legacy(f);
   assert.match((await f.run('delete scout confirm force-legacy')).content, /configured force-legacy admins/);
   const { reply, command } = await forcePreview(f);
-  assert.ok(reply.includes(e.handDir)); assert.ok(reply.includes(e.workDir!)); assert.match(reply, /user 42/);
+  assert.ok(reply.includes(e.handDir)); assert.ok(reply.includes(e.workDir!)); assert.match(reply, /@cc-scout:test/);
   assert.ok(existsSync(e.handDir)); assert.equal(existsSync(join(e.handDir, '.cc-spawner-owner')), false);
   assert.match((await f.run(command, 9)).content, /Deleted/);
   assert.equal(existsSync(e.handDir), false); assert.equal(existsSync(e.workDir!), false);
-  assert.deepEqual(f.deactivated, [42]); assert.equal(f.registry.all().length, 0);
+  assert.deepEqual(f.deactivated, [B42]); assert.equal(f.registry.all().length, 0);
   assert.match((await f.run(command, 9)).content, /not found/);
 });
 
@@ -829,7 +837,7 @@ test('force legacy re-previews replacement inode and registry changes, and liven
   assert.match((await f.run(command, 9)).content, /Force-legacy preview/);
   assert.ok(existsSync(join(e.handDir, 'new')));
   const next = await forcePreview(f);
-  f.registry.update(e, { botUserId: 43 });
+  f.registry.update(e, { botUserId: B43 });
   assert.match((await f.run(next.command, 9)).content, /Force-legacy preview/);
   const again = await forcePreview(f); f.state.process = true;
   assert.match((await f.run(again.command, 9)).content, /STOPPED/);
@@ -845,7 +853,7 @@ for (const mode of ['root', 'foreign', 'symlink', 'shared', 'bot', 'canonical'] 
     let workDir: string | undefined = join(f.config.projectDir, 'other-work');
     if (mode === 'shared') workDir = join(e.workDir!, 'nested');
     if (mode === 'canonical') { workDir = join(f.dir, 'alias'); symlinkSync(e.workDir!, workDir); }
-    legacy(f, { suffix: 'other', friendlyName: 'Other', tmuxSession: 'cc-other', handDir: join(f.config.handsDir, 'cc-other'), workDir, botUserId: mode === 'bot' ? 42 : 43 });
+    legacy(f, { suffix: 'other', friendlyName: 'Other', tmuxSession: 'cc-other', handDir: join(f.config.handsDir, 'cc-other'), workDir, botUserId: mode === 'bot' ? B42 : B43 });
   }
   const reply = (await f.run('delete scout confirm force-legacy', 9)).content;
   assert.doesNotMatch(reply, /Force-legacy preview/); assert.match(reply, /refused|shared|subtree/);
@@ -860,7 +868,7 @@ test('list stopped size sort and creator filters combine; unknown does not mean 
   assert.ok(sorted.indexOf('**Other**') < sorted.indexOf('**Pathfinder**')); assert.match(sorted, /0 MB/);
   assert.doesNotMatch((await f.run('list stopped mine by size')).content, /\*\*Other\*\*/);
   assert.doesNotMatch((await f.run('list stopped by size by=unknown')).content, /Pathfinder/);
-  assert.match((await f.run('list stopped by=1')).content, /Pathfinder/);
+  assert.match((await f.run('list stopped by=@u1:test')).content, /Pathfinder/);
 });
 
 test('force legacy token expires and cannot cross owners or authorize new shared references', async () => {
@@ -873,7 +881,7 @@ test('force legacy token expires and cannot cross owners or authorize new shared
     assert.match((await f.run(first.command, 9)).content, /Force-legacy preview/);
   } finally { Date.now = now; }
   const second = await forcePreview(f);
-  legacy(f, { suffix: 'other', friendlyName: 'Other', tmuxSession: 'cc-other', handDir: join(f.config.handsDir, 'cc-other'), workDir: e.workDir, botUserId: 43 });
+  legacy(f, { suffix: 'other', friendlyName: 'Other', tmuxSession: 'cc-other', handDir: join(f.config.handsDir, 'cc-other'), workDir: e.workDir, botUserId: B43 });
   assert.match((await f.run(second.command, 9)).content, /shared/);
   assert.ok(existsSync(e.handDir)); assert.deepEqual(f.deactivated, []);
 });
@@ -892,18 +900,18 @@ for (const force of [false, true]) test('implicit projectDir does not share anot
   const f = fixture({ workRoot: undefined });
   const e = force ? legacy(f) : f.add();
   const other = legacy(f, { suffix: 'other', friendlyName: 'Other', tmuxSession: 'cc-other',
-    handDir: join(f.config.handsDir, 'cc-other'), workDir: undefined, botUserId: 43 });
+    handDir: join(f.config.handsDir, 'cc-other'), workDir: undefined, botUserId: B43 });
   const command = force ? (await forcePreview(f)).command : 'delete scout confirm';
   assert.match((await f.run(command, 9)).content, /Deleted/);
   assert.equal(existsSync(e.workDir!), false);
   assert.ok(existsSync(other.handDir)); assert.ok(existsSync(f.config.projectDir));
-  assert.deepEqual(f.deactivated, [42]);
+  assert.deepEqual(f.deactivated, [B42]);
 });
 
 test('force legacy token ignores unrelated activity but binds reference changes', async () => {
   const f = fixture(); legacy(f);
   const other = legacy(f, { suffix: 'other', friendlyName: 'Other', tmuxSession: 'cc-other',
-    handDir: join(f.config.handsDir, 'cc-other'), workDir: undefined, botUserId: 43 });
+    handDir: join(f.config.handsDir, 'cc-other'), workDir: undefined, botUserId: B43 });
   const first = await forcePreview(f);
   f.registry.update(other, { seedFile: join(f.config.projectDir, 'new-seed') });
   assert.match((await f.run(first.command, 9)).content, /Force-legacy preview/);
@@ -923,7 +931,7 @@ test('explicit admins work without an owner and cannot use ordinary owner-only d
   assert.match((await f.run(command, 1)).content, /configured force-legacy admins/);
   assert.match((await f.run(command, 9)).content, /Force-legacy preview/);
   assert.match((await f.run(command, 2)).content, /Deleted/);
-  assert.equal(existsSync(e.handDir), false); assert.deepEqual(f.deactivated, [42]);
+  assert.equal(existsSync(e.handDir), false); assert.deepEqual(f.deactivated, [B42]);
 });
 
 for (const adminUserIds of [[], [2]]) test('explicit admin list replaces owner fallback: ' + JSON.stringify(adminUserIds), async () => {
@@ -942,7 +950,7 @@ test('admin removal revokes a pending legacy confirmation', async () => {
   assert.ok(existsSync(e.handDir)); assert.deepEqual(f.deactivated, []);
 });
 
-for (const overrides of [{ allowedUsers: [1] }, { allowedStreams: ['elsewhere'] }]) test('force-legacy admins still need normal authorization ' + JSON.stringify(overrides), async () => {
+for (const overrides of [{ allowedUsers: [U(1)] }, { allowedRooms: ['!elsewhere:test'] }]) test('force-legacy admins still need normal authorization ' + JSON.stringify(overrides), async () => {
   const f = fixture({ adminUserIds: [2], ...overrides }); const e = legacy(f);
   const reply = await f.run('delete scout force-legacy', 2);
   assert.doesNotMatch(reply.content, /Force-legacy preview/);
@@ -955,12 +963,12 @@ test('no owner and omitted admin list disables force-legacy', async () => {
   assert.ok(existsSync(e.handDir)); assert.deepEqual(f.deactivated, []);
 });
 
-test('compact lists: dozens of hands, safe topics, relative activity and no repeated tmux names', async () => {
+test('compact lists: dozens of hands, safe room names, relative activity and no repeated tmux names', async () => {
   const f = fixture();
   for (let i = 0; i < 36; i++) f.add({
     suffix: `hand-${i}`, friendlyName: `Hand ${i}`, tmuxSession: `cc-hand-${i}`,
-    botEmail: `hand-${i}@offline`, botUserId: 100 + i,
-    topic: i === 0 ? 'a > **b** [[msg:123]]' : `topic ${i}`,
+    botUserId: `@cc-hand-${i}:test`,
+    roomName: i === 0 ? 'a > **b** [[msg:123]]' : `room ${i}`, roomId: `!room${i}:test`,
     lastActivity: new Date(Date.now() - 10 * 86400_000).toISOString(),
   });
   for (const command of ['list stopped', 'list']) {
@@ -971,11 +979,11 @@ test('compact lists: dozens of hands, safe topics, relative activity and no repe
     assert.ok(result.content.endsWith('\n\n'));
     const rows = result.content.split('\n').filter(line => line.startsWith('| **'));
     assert.equal(rows.length, 36);
-    // Cells carry no escaped pipes at all: Zulip has no backslash escapes.
+    // Cells carry no escaped pipes at all: registry text is written with character references.
     for (const row of rows) assert.equal(row.split('|').length, command === 'list stopped' ? 8 : 7, row);
     assert.equal(result.content.match(/\| 10 d ago \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\) \|/g)?.length, 36);
-    assert.match(result.content, /#narrow\/stream\/7\/topic\//);
-    assert.match(result.content, /#\*\*cc-hands>topic 35\*\*/);
+    assert.match(result.content, /\[a &#62; &#42;&#42;b&#42;&#42; &#91;&#91;msg&#58;123&#93;&#93;\]\(https:\/\/matrix\.to\/#\/!room0%3Atest\)/);
+    assert.match(result.content, /\[room 35\]\(https:\/\/matrix\.to\/#\/!room35%3Atest\)/);
     assert.doesNotMatch(result.content, /\[\[msg:|tmux|\d\dT\d\d:|\\/);
   }
 });
@@ -983,7 +991,7 @@ test('compact lists: dozens of hands, safe topics, relative activity and no repe
 test('legacy same-suffix rows expose usable targets, even with hidden collisions', async () => {
   const f = fixture();
   const a = f.add({ friendlyName: undefined, nameAliases: [], tmuxSession: 'cc-opus-5-5-scout', personaName: 'Claude-Code-opus-5-5-scout' });
-  const b = f.add({ handDir: join(f.config.handsDir, 'cc-sonnet-5-5-scout'), workDir: join(f.config.projectDir, 'hands', 'cc-sonnet-5-5-scout'), friendlyName: undefined, nameAliases: [], tmuxSession: 'cc-sonnet-5-5-scout', personaName: 'Claude-Code-sonnet-5-5-scout', botEmail: 'second@offline', botUserId: 43, spawnedBy: { userId: 2, username: 'Other' } });
+  const b = f.add({ handDir: join(f.config.handsDir, 'cc-sonnet-5-5-scout'), workDir: join(f.config.projectDir, 'hands', 'cc-sonnet-5-5-scout'), friendlyName: undefined, nameAliases: [], tmuxSession: 'cc-sonnet-5-5-scout', personaName: 'Claude-Code-sonnet-5-5-scout', botUserId: B43, spawnedBy: { userId: U(2), username: 'Other' } });
   const stopped = (await f.run('list stopped')).content;
   for (const e of [a, b]) assert.ok(stopped.includes(`**scout** (\`${e.tmuxSession}\`)`));
   const filtered = (await f.run('list stopped mine')).content;
@@ -1014,21 +1022,21 @@ test('legacy same-suffix rows expose usable targets, even with hidden collisions
 test('alias collisions also disambiguate list rows', async () => {
   const f = fixture();
   const a = f.add();
-  f.add({ suffix: 'other', friendlyName: 'Other', nameAliases: ['Pathfinder'], tmuxSession: 'cc-other', botEmail: 'other@offline' });
+  f.add({ suffix: 'other', friendlyName: 'Other', nameAliases: ['Pathfinder'], tmuxSession: 'cc-other', botUserId: B43 });
   assert.ok((await f.run('list stopped')).content.includes(`**Pathfinder** (\`${a.tmuxSession}\`)`));
   assert.match((await f.run('delete Pathfinder confirm')).content, /Ambiguous/);
 });
 
 test('list uses reserved target when another suffix also matches the tmux target', async () => {
   const f = fixture(); const a = f.add({ friendlyName: undefined });
-  f.add({ suffix: 'cc-scout', friendlyName: 'Other', nameAliases: ['scout'], tmuxSession: 'cc-other', botEmail: 'other@offline' });
+  f.add({ suffix: 'cc-scout', friendlyName: 'Other', nameAliases: ['scout'], tmuxSession: 'cc-other', botUserId: B43 });
   assert.ok((await f.run('list stopped')).content.includes(`**scout** (\`hand:${a.tmuxSession}\`)`));
-  assert.deepEqual(f.registry.matchingHands(a.botEmail), [a]);
+  assert.deepEqual(f.registry.matchingHands(a.botUserId), [a]);
 });
 
 test('tables keep model in both lists, escape cells, preserve unknowns and separate warnings', async () => {
   const f = fixture();
-  const a = f.add({ topic: 'road | map', lastActivity: 'invalid', spawnedBy: { userId: 1, username: 'A | B\n**C**' } });
+  const a = f.add({ roomName: 'road | map', lastActivity: 'invalid', spawnedBy: { userId: U(1), username: 'A | B\n**C**' } });
   let result = (await f.run('list stopped')).content;
   assert.match(result, /\n\n\| Hand \| Model \| Home \| Size \| Activity \| Creator \|\n/);
   assert.match(result, /\| \*\*Pathfinder\*\* \| claude-opus-5-5 \|/);
@@ -1036,8 +1044,8 @@ test('tables keep model in both lists, escape cells, preserve unknowns and separ
   const rows = result.split('\n').filter(line => line.startsWith('| **'));
   assert.equal(rows.length, 1);
   assert.equal(rows[0].split('|').length, 8);
-  assert.ok(!result.includes('\\'), 'Zulip would show any backslash escape literally');
-  f.registry.update(a, { status: 'alive', streamName: '', streamId: 0, topic: '', spawnedBy: undefined });
+  assert.ok(!result.includes('\\'), 'no backslash escapes: references carry no delimiter');
+  f.registry.update(a, { status: 'alive', roomName: '', roomId: '', spawnedBy: undefined });
   result = (await f.run('list')).content;
   assert.match(result, /\n\n\| Hand \| Model \| Home \| Activity \| Creator \|\n/);
   assert.match(result, /\| \*\*Pathfinder\*\* \| claude-opus-5-5 \| home unknown \| activity unknown \| unknown \|\n\n$/);
@@ -1046,7 +1054,7 @@ test('tables keep model in both lists, escape cells, preserve unknowns and separ
 test('upper-case HAND: is the reserved namespace, not an imported alias', async () => {
   const f = fixture(); const a = f.add({ friendlyName: undefined });
   const other = f.add({ tmuxSession: 'cc-other', suffix: 'cc-scout', friendlyName: 'Other', nameAliases: ['scout', 'HAND:cc-other', 'hand:CC-SCOUT'],
-    botEmail: 'other@offline', botUserId: 43, handDir: join(f.config.handsDir, 'cc-other'), workDir: join(f.config.projectDir, 'hands', 'cc-other') });
+    botUserId: B43, handDir: join(f.config.handsDir, 'cc-other'), workDir: join(f.config.projectDir, 'hands', 'cc-other') });
   assert.deepEqual(f.registry.matchingHands('HAND:cc-other'), [other]);
   assert.deepEqual(f.registry.matchingHands('HAND:CC-SCOUT'), [], 'payload stays exact; the alias spelling is not consulted');
   const preview = (await f.run('delete HAND:cc-scout')).content;
@@ -1059,7 +1067,7 @@ test('upper-case HAND: is the reserved namespace, not an imported alias', async 
 test('delete confirmation hint selects its exact hand despite colliding suffix and tmux', async () => {
   const f = fixture(); const a = f.add({ friendlyName: undefined });
   f.add({ tmuxSession: 'cc-other', suffix: 'cc-scout', friendlyName: 'Other', nameAliases: ['scout'],
-    botEmail: 'other@offline', botUserId: 43, handDir: join(f.config.handsDir, 'cc-other'), workDir: join(f.config.projectDir, 'hands', 'cc-other') });
+    botUserId: B43, handDir: join(f.config.handsDir, 'cc-other'), workDir: join(f.config.projectDir, 'hands', 'cc-other') });
   const preview = (await f.run('delete hand:cc-scout')).content;
   const command = preview.match(/`(delete [^`]+ confirm)`/)![1];
   assert.equal(command, 'delete hand:cc-scout confirm');

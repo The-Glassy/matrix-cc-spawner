@@ -17,18 +17,29 @@ import { Registry, type BotEntry } from '../src/registry.js';
 import type { Tmux } from '../src/tmux.js';
 import { TranscriptWatcher, transcriptPath } from '../src/transcript-watch.js';
 import { testConfig, tmp, withHandPanes } from './helpers.js';
+import { handLocalpart } from '../src/names.js';
 import { CLAUDE_323_CONFIRM, CLAUDE_323_CHANGED, CLAUDE_CONFIRM, CLAUDE_CHANGED, CODEX_MODELS, CODEX_REASONING, CODEX_CHANGED } from './model-fixtures.js';
 
-const home: Where = { kind: 'stream', streamName: 'cc-hands', streamId: 7, topic: 'old' };
-const elsewhere: Where = { kind: 'stream', streamName: 'elsewhere', streamId: 8, topic: 'new' };
-function fixture(overrides: Partial<SpawnerConfig> = {}) {
+const uid = (n: number) => `@u${n}:test`;
+const A = '@cc-scout:test';
+const B = '@cc-b:test';
+const home = { kind: 'room', roomId: '!old:test', roomName: 'cc-hands' } as const satisfies Where;
+const elsewhere = { kind: 'room', roomId: '!new:test', roomName: 'elsewhere' } as const satisfies Where;
+/** Same room name, another room: a rehome by id (Zulip's topic change has no Matrix equivalent). */
+const renamedRoom = { kind: 'room', roomId: '!changed:test', roomName: 'cc-hands' } as const satisfies Where;
+type FixtureOverrides = Omit<Partial<SpawnerConfig>, 'ownerUserId' | 'allowedUsers'> & { ownerUserId?: number | null; allowedUsers?: number[] };
+function fixture(overrides: FixtureOverrides = {}) {
   const dir = tmp();
-  const config = testConfig(dir, { allowedUsers: [1, 2, 9, 10], allowedStreams: ['*'], creatorOnlyControls: true, ownerUserId: 9, ...overrides });
+  const { ownerUserId: ownerOverride, allowedUsers: usersOverride, ...rest } = overrides;
+  const ownerUserId = 'ownerUserId' in overrides ? (ownerOverride == null ? ownerOverride : uid(ownerOverride)) : uid(9);
+  const config = testConfig(dir, { allowedUsers: (usersOverride ?? [1, 2, 9, 10]).map(uid), allowedRooms: ['*'], creatorOnlyControls: true, ...rest,
+    ...(ownerUserId === undefined ? {} : { ownerUserId }) });
+  if ('creatorOnlyControls' in overrides && overrides.creatorOnlyControls === undefined) delete config.creatorOnlyControls;
   const registry = new Registry(join(dir, 'registry.json'));
   const launches: LaunchRequest[] = [];
-  const subscriptions: [number, string][] = [];
-  const renames: [number, string][] = [];
-  const posts: { streamName: string; topic: string; content: string }[] = [];
+  const subscriptions: [string, string][] = [];
+  const renames: [string, string][] = [];
+  const posts: { roomId: string; roomName: string; content: string }[] = [];
   const keys: string[][] = [];
   const texts: string[] = [];
   const state = { running: false, warning: undefined as string | undefined, failLaunch: false, failRename: false, failSubscribe: false, existingBot: false,
@@ -44,7 +55,7 @@ function fixture(overrides: Partial<SpawnerConfig> = {}) {
     async sendKeys(_s: string, ...k: string[]) { keys.push(k); if (k.includes('Escape')) state.escaped = true; },
     async sendText(_s: string, text: string) { texts.push(text); state.escaped = false; },
   } as unknown as Tmux;
-  const notifier = { async postHome(e: { streamName: string; topic: string }, content: string) { posts.push({ ...e, content }); return 1; }, async dm() {}, async reply() {} };
+  const notifier = { async postHome(e: { roomId: string; roomName: string }, content: string) { posts.push({ roomId: e.roomId, roomName: e.roomName, content }); return 1; }, async dm() {}, async reply() {} };
   const watcher = new TranscriptWatcher(registry, host, withHandPanes(tmux, registry), notifier, config, () => 'spawner');
   const launcher = { async launch(req: LaunchRequest) {
     launches.push(req);
@@ -53,26 +64,26 @@ function fixture(overrides: Partial<SpawnerConfig> = {}) {
     return { warning: state.warning };
   } } as unknown as ClaudeLauncher;
   const provisioner = {
-    async ensure(_full: string, short: string) {
-      const previous = registry.all().find(e => e.tmuxSession === short && e.botUserId > 0);
-      return { bot: { userId: previous?.botUserId ?? 42, email: previous?.botEmail ?? `${short}-bot@x`, apiKey: 'offline' }, created: !state.existingBot && registry.all().length === 1 };
+    async ensure(_displayName: string, localpart: string) {
+      const previous = registry.all().find(e => handLocalpart(e.tmuxSession) === localpart && e.botUserId !== '');
+      return { bot: { userId: previous?.botUserId ?? `@${localpart}:test` }, created: !state.existingBot && registry.all().length === 1 };
     },
-    async subscribe(id: number, stream: string) { if (state.failSubscribe) throw new Error('subscription refused'); subscriptions.push([id, stream]); },
-    async rename(id: number, name: string) { if (state.failRename) throw new Error('rename refused'); renames.push([id, name]); },
-    credsFor() { return { email: 'hand-bot@x', key: 'offline', site: 'https://offline.invalid' }; },
+    async credentials(userId: string) { return { homeserver: 'https://offline.invalid', user_id: userId, device_id: 'HANDTEST', access_token: 'offline' }; },
+    async subscribe(id: string, roomId: string) { if (state.failSubscribe) throw new Error('subscription refused'); subscriptions.push([id, roomId]); },
+    async rename(id: string, name: string) { if (state.failRename) throw new Error('rename refused'); renames.push([id, name]); },
   } as unknown as Provisioner;
   const actions = new SpawnerActions({ config, registry, host, tmux, launcher, provisioner, notifier, watcher,
-    groupCheck: async () => false, realm: 'offline', codexBoundary: async () => 100,
+    realm: 'offline', codexBoundary: async () => 100,
     modelSwitcher: new LiveModelSwitcher(tmux, async () => {}),
   });
-  const run = (body: string, where = home, userId = 1) => actions.run({ body, cmd: parseCommand(body), where, invoker: { kind: 'user', userId, name: `User ${userId}` } });
+  const run = (body: string, where: Where = home, userId = 1) => actions.run({ body, cmd: parseCommand(body), where, invoker: { kind: 'user', userId: uid(userId), name: `User ${userId}` } });
   function prior(patch: Partial<BotEntry> = {}) {
     const e: BotEntry = {
       suffix: 'scout', personaName: '[cc-sonnet-5-5] Scout', nameScheme: 'stable-v2', harness: 'cc', engine: 'claude',
       tmuxSession: 'cc-scout', handDir: join(dir, 'hand-files', 'cc-scout'), workDir: join(dir, 'kept-work'), workDirReady: true,
-      botUserId: 42, botEmail: 'cc-scout-bot@x', streamName: 'cc-hands', streamId: 7, topic: 'old',
+      botUserId: A, roomName: 'cc-hands', roomId: '!old:test',
       model: 'claude-sonnet-5-5', effort: 'high', sessionId: '12345678-1234-1234-1234-123456789abc', status: 'reaped',
-      spawnedBy: { userId: 1, username: 'Creator' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(), seedFile: join(dir, 'seed.md'),
+      spawnedBy: { userId: uid(1), username: 'Creator' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(), seedFile: join(dir, 'seed.md'),
       ...patch,
     };
     mkdirSync(e.workDir ?? config.projectDir, { recursive: true });
@@ -98,46 +109,45 @@ function fixture(overrides: Partial<SpawnerConfig> = {}) {
 for (const user of [1, 9]) for (const model of ['sonnet-5-5', 'opus-5-5']) test(`user ${user} rehomes and resumes with ${model}, retaining creator, bot, paths, transcript`, async () => {
   const f = fixture();
   const before = f.prior();
-  f.subscriptions.push([42, 'cc-hands']); // previous subscription must never be removed
+  f.subscriptions.push([A, '!old:test']); // previous room membership must never be removed
   const result = await f.run(`spawn ${model} name=scout`, elsewhere, user);
   assert.match(result.content, /Revived/);
   const e = f.registry.alive()[0];
-  assert.equal(e.streamId, 8); assert.equal(e.streamName, 'elsewhere'); assert.equal(e.topic, 'new');
-  assert.equal(e.spawnedBy?.userId, 1);
-  for (const field of ['botUserId', 'botEmail', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) assert.equal(e[field], before[field], field);
-  assert.deepEqual(f.subscriptions, [[42, 'cc-hands'], [42, 'elsewhere']]);
+  assert.equal(e.roomId, '!new:test'); assert.equal(e.roomName, 'elsewhere');
+  assert.equal(e.spawnedBy?.userId, uid(1));
+  for (const field of ['botUserId', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) assert.equal(e[field], before[field], field);
+  assert.deepEqual(f.subscriptions, [[A, '!old:test'], [A, '!new:test']]);
   assert.equal(f.launches[0].resume, true); assert.equal(f.launches[0].model, `claude-${model}`);
   assert.match(buildCommand(f.config, f.launches[0]), /--resume.*--model/);
   assert.equal(e.transcriptOffset, 3);
   assert.equal(readFileSync(join(e.workDir!, 'keep.txt'), 'utf8'), 'work');
-  assert.deepEqual(JSON.parse(readFileSync(join(e.handDir, 'mcpl-bridge.json'), 'utf8')).servers.zulip.openChannels, ['zulip:elsewhere']);
-  assert.equal(JSON.parse(readFileSync(join(e.handDir, 'mcpl-bridge.json'), 'utf8')).servers.zulip.transport.env.ZULIP_UPLOAD_ROOTS, `work=${before.workDir}`);
-  assert.deepEqual(JSON.parse(readFileSync(join(e.handDir, 'zulip-state/filters.json'), 'utf8')), { streams: ['elsewhere'] });
-  assert.match(readFileSync(e.seedFile, 'utf8'), /#elsewhere > new/);
+  assert.deepEqual(JSON.parse(readFileSync(join(e.handDir, 'mcpl-bridge.json'), 'utf8')).servers.matrix.openChannels, ['matrix:!new:test']);
+  assert.equal(JSON.parse(readFileSync(join(e.handDir, 'matrix.json'), 'utf8')).user_id, A);
+  assert.match(readFileSync(e.seedFile, 'utf8'), /"elsewhere" \(!new:test\)/);
   assert.equal(f.renames.length, model === 'sonnet-5-5' ? 0 : 1, 'unchanged revival must not modernize the display name');
   assert.equal(e.model, `claude-${model}`);
   const persisted = new Registry(join(f.dir, 'registry.json')); persisted.load();
-  assert.equal(persisted.alive()[0].streamId, 8);
+  assert.equal(persisted.alive()[0].roomId, '!new:test');
 });
 
-for (const where of [elsewhere, { ...home, topic: 'changed' }]) for (const model of ['sonnet-5-5', 'opus-5-5']) test(`noncreator cannot rehome/topic/remodel (${where.topic}, ${model})`, async () => {
+for (const where of [elsewhere, renamedRoom]) for (const model of ['sonnet-5-5', 'opus-5-5']) test(`noncreator cannot rehome/remodel (${where.roomId}, ${model})`, async () => {
   const f = fixture(); const e = f.prior();
   assert.match((await f.run(`spawn ${model} name=scout`, where, 2)).content, /Only this hand's creator/);
   assert.equal(f.launches.length, 0); assert.deepEqual(f.renames, []); assert.deepEqual(f.subscriptions, []);
-  assert.equal(f.registry.all().length, 1); assert.equal(e.topic, 'old');
+  assert.equal(f.registry.all().length, 1); assert.equal(e.roomId, '!old:test');
 });
 
 test('noncreator may still revive unchanged home/model; creator not transferred', async () => {
   const f = fixture(); f.prior();
   assert.match((await f.run('spawn sonnet-5-5 name=scout', home, 2)).content, /Revived/);
-  assert.equal(f.registry.alive()[0].spawnedBy?.userId, 1);
+  assert.equal(f.registry.alive()[0].spawnedBy?.userId, uid(1));
 });
 
 test('ownerUserId configurable, and allowedUsers does not implicitly grant ownership', async () => {
   const f = fixture({ ownerUserId: 10 }); f.prior();
   assert.match((await f.run('spawn opus-5-5 name=scout', home, 9)).content, /Only this hand's creator/);
   assert.match((await f.run('spawn opus-5-5 name=scout', home, 10)).content, /Revived/);
-  assert.equal(f.registry.alive()[0].spawnedBy?.userId, 1);
+  assert.equal(f.registry.alive()[0].spawnedBy?.userId, uid(1));
 });
 
 for (const engine of ['claude', 'codex'] as const) test(`${engine}: cross-engine revival refused even with same suffix`, async () => {
@@ -160,7 +170,7 @@ for (const scheme of ['bracket-v1', undefined] as const) test(`legacy ${scheme ?
 });
 
 test('ambiguous historical suffix is refused rather than guessing a bot', async () => {
-  const f = fixture(); f.prior(); f.prior({ tmuxSession: 'cc-other-scout', personaName: '[cc-haiku-4-5] Scout', botUserId: 43 });
+  const f = fixture(); f.prior(); f.prior({ tmuxSession: 'cc-other-scout', personaName: '[cc-haiku-4-5] Scout', botUserId: B });
   assert.match((await f.run('spawn opus-5-5 name=scout')).content, /Ambiguous/);
   assert.deepEqual(f.subscriptions, []);
 });
@@ -169,7 +179,7 @@ test('new hand stable names ignore model, model slug, and workdir keeps its iden
   const f = fixture();
   assert.match((await f.run('spawn opus-5-5 name=Scout')).content, /Spawned/);
   const e = f.registry.alive()[0];
-  assert.equal(e.nameScheme, 'stable-v2'); assert.equal(e.tmuxSession, 'cc-scout'); assert.equal(e.botEmail, 'cc-scout-bot@x');
+  assert.equal(e.nameScheme, 'stable-v2'); assert.equal(e.tmuxSession, 'cc-scout'); assert.equal(e.botUserId, '@cc-scout:test');
   assert.equal(e.workDir, join(f.config.projectDir, 'hands/cc-scout'));
   assert.equal(e.personaName, '[cc-opus-5-5/d] Scout');
 });
@@ -196,10 +206,10 @@ test('Codex stopped model-change resumes id, passes model and effort every time;
   assert.equal(f.registry.alive()[0].effort, 'medium');
   assert.match(f.state.codexCommand, /'resume'.*'--model=gpt-6.1-terra'.*model_reasoning_effort.*medium/);
   assert.ok(f.state.codexCommand.includes(e.sessionId));
-  assert.ok(f.state.codexCommand.includes(`ZULIP_UPLOAD_ROOTS="work=${e.workDir}"`));
-  assert.deepEqual(f.renames, [[42, '[cx-gpt-6-1-terr/med] Scout']]);
+  assert.ok(f.state.codexCommand.includes(`MATRIX_MCP_CONFIG="${join(e.handDir, 'matrix.json')}"`));
+  assert.deepEqual(f.renames, [[A, 'Codex Scout']]);
   const args = codexArgs(f.config, { ...f.launches[0], personaName: e.personaName, model: 'gpt-6.1-terra', effort: 'medium', sessionId: e.sessionId,
-    resume: true, tmuxSession: e.tmuxSession, bridgeConfig: join(e.handDir, 'mcpl-bridge.json'), seedFile: e.seedFile, streamName: 'elsewhere', topic: 'new', spawnedBy: 'Creator' });
+    resume: true, tmuxSession: e.tmuxSession, bridgeConfig: join(e.handDir, 'mcpl-bridge.json'), seedFile: e.seedFile, roomName: 'elsewhere', roomId: '!new:test', spawnedBy: 'Creator' });
   assert.equal(args[0], 'resume'); assert.ok(args.includes('--model=gpt-6.1-terra')); assert.ok(args.includes(e.sessionId));
 });
 
@@ -218,7 +228,7 @@ for (const engine of ['claude', 'codex'] as const) test(`${engine} live switch k
   assert.equal(f.e.sessionId, before.sessionId); assert.equal(f.e.workDir, before.workDir); assert.equal(f.e.tmuxSession, before.tmuxSession);
   assert.equal(f.e.model, engine === 'claude' ? 'claude-opus-5-5' : 'gpt-6.1-terra');
   assert.equal(f.e.effort, engine === 'claude' ? 'high' : 'medium');
-  assert.deepEqual(f.renames, [[42, engine === 'claude' ? '[cc-opus-5-5/h] Scout' : '[cx-gpt-6-1-terr/med] Scout']]);
+  assert.deepEqual(f.renames, [[A, engine === 'claude' ? 'CC opus-5-5 Scout' : 'Codex Scout']]);
 });
 
 for (const engine of ['claude', 'codex'] as const) test(`${engine} live cross-engine/unauthorized refusals have no terminal effects`, async () => {
@@ -242,10 +252,10 @@ test('live rename failure is warning, not a model rollback', async () => {
   assert.equal(f.e.model, 'claude-opus-5-5'); assert.equal(f.e.personaName, '[cc-sonnet-5-5] Scout');
 });
 
-for (const request of ['model scout effort=medium', 'model scout gpt-absent effort=medium']) test(`${request}: home-topic snapshot, auth numeric answer, reopen/verify/apply`, async () => {
+for (const request of ['model scout effort=medium', 'model scout gpt-absent effort=medium']) test(`${request}: home-room snapshot, auth numeric answer, reopen/verify/apply`, async () => {
   const f = live('codex'); f.state.panes = ['Ask Codex to do anything', CODEX_MODELS];
   assert.match((await f.run(request, elsewhere)).content, /menu posted/);
-  assert.equal(f.posts[0].streamName, 'cc-hands'); assert.equal(f.posts[0].topic, 'old');
+  assert.equal(f.posts[0].roomName, 'cc-hands'); assert.equal(f.posts[0].roomId, '!old:test');
   assert.match(f.posts[0].content, /6\. GPT-6.1 Terra/); assert.match(f.posts[0].content, /More entries/);
   assert.equal(f.e.model, 'gpt-6-sol'); assert.equal(f.renames.length, 0);
   assert.deepEqual(f.keys.slice(-2), [['Escape'], ['Escape']]);
@@ -348,15 +358,14 @@ test('subscription failure does not record a successful home move', async t => {
   t.mock.method(console, 'error', () => {});
   const f = fixture(); f.prior(); f.state.failSubscribe = true;
   assert.match((await f.run('spawn opus-5-5 name=scout', elsewhere)).content, /failed/);
-  assert.equal(f.registry.all().at(-1)!.streamId, 7);
-  assert.equal(f.registry.all().at(-1)!.topic, 'old');
+  assert.equal(f.registry.all().at(-1)!.roomId, '!old:test');
   assert.deepEqual(f.renames, []);
 });
 
 test('owner can live-switch another creator’s hand without transferring ownership', async () => {
   const f = live();
   assert.match((await f.run('model scout opus-5-5', home, 9)).content, /without stopping/);
-  assert.equal(f.e.spawnedBy?.userId, 1);
+  assert.equal(f.e.spawnedBy?.userId, uid(1));
 });
 
 test('no running hand, pending question, and live Claude effort have clear refusals', async () => {
@@ -399,7 +408,7 @@ for (const failed of [false, true]) test(`missing-author revival (failed=${faile
   assert.equal(f.registry.alive()[0].spawnedBy, undefined);
 });
 
-for (const where of [home, { kind: 'dm' } as Where]) for (const user of [2, 1, 9]) {
+for (const where of [home, { kind: 'dm', roomId: '!dm:test', userIds: [uid(1)] } as Where]) for (const user of [2, 1, 9]) {
   test(`press in ${where.kind} by user ${user} enforces creator/owner for all keys`, async () => {
     const f = live();
     const result = await f.run('press scout /model enter', where, user);
@@ -409,7 +418,7 @@ for (const where of [home, { kind: 'dm' } as Where]) for (const user of [2, 1, 9
   });
 }
 
-for (const stage of ['prepare', 'boundary', 'filters', 'bridge', 'seed', 'launch']) {
+for (const stage of ['prepare', 'boundary', 'credentials', 'bridge', 'seed', 'launch']) {
   test(`failed rehome at ${stage} restores authoritative home/files and permits old-home retry`, async t => {
     t.mock.method(console, 'error', () => {});
     const f = fixture();
@@ -417,11 +426,11 @@ for (const stage of ['prepare', 'boundary', 'filters', 'bridge', 'seed', 'launch
     const before = f.prior(codex ? { engine: 'codex', model: 'gpt-6-sol', harness: 'cx', personaName: '[cx-gpt-6-sol] Scout' } : {});
     const { handPaths, writeHandFiles } = await import('../src/handfiles.js');
     const paths = handPaths(f.config.handsDir, before.tmuxSession, before.handDir);
-    await writeHandFiles(f.host, f.config, before.tmuxSession, home.streamName,
-      { email: 'hand-bot@x', key: 'offline', site: 'https://offline.invalid' }, 'old seed', before.handDir, before.workDir);
-    const files = [paths.filters, paths.bridgeConfig, paths.seed];
+    await writeHandFiles(f.host, f.config, before.tmuxSession, home.roomId,
+      { homeserver: 'https://offline.invalid', user_id: A, device_id: 'HANDOLD', access_token: 'old' }, 'old seed', before.handDir);
+    const files = [paths.matrixConfig, paths.bridgeConfig, paths.seed];
     const originals = files.map(p => readFileSync(p, 'utf8'));
-    f.subscriptions.push([42, home.streamName]);
+    f.subscriptions.push([A, home.roomId]);
     const undo: (() => void)[] = [];
     if (stage === 'prepare') {
       const mock = t.mock.method(f.host, 'exec', async () => { throw new Error('prepare failed'); });
@@ -430,13 +439,13 @@ for (const stage of ['prepare', 'boundary', 'filters', 'bridge', 'seed', 'launch
       // Access dependencies solely to inject a boundary failure and verify staged destination.
       const deps = (f.actions as unknown as { d: import('../src/actions.js').ActionDeps }).d;
       deps.codexBoundary = async e => {
-        assert.equal(e.streamId, 8);
-        assert.equal(f.registry.all().at(-1)!.streamId, 7);
+        assert.equal(e.roomId, '!new:test');
+        assert.equal(f.registry.all().at(-1)!.roomId, '!old:test');
         throw new Error('boundary failed');
       };
-      undo.push(() => { deps.codexBoundary = async e => { assert.equal(e.streamId, 7); return 100; }; });
-    } else if (['filters', 'bridge', 'seed'].includes(stage)) {
-      const target = stage === 'filters' ? paths.filters : stage === 'bridge' ? paths.bridgeConfig : paths.seed;
+      undo.push(() => { deps.codexBoundary = async e => { assert.equal(e.roomId, '!old:test'); return 100; }; });
+    } else if (['credentials', 'bridge', 'seed'].includes(stage)) {
+      const target = stage === 'credentials' ? paths.matrixConfig : stage === 'bridge' ? paths.bridgeConfig : paths.seed;
       const write = f.host.writeFile.bind(f.host);
       let once = true;
       const mock = t.mock.method(f.host, 'writeFile', async (p, content, mode) => {
@@ -449,17 +458,17 @@ for (const stage of ['prepare', 'boundary', 'filters', 'bridge', 'seed', 'launch
     assert.match((await f.run(`spawn ${model} name=scout`, elsewhere)).content, /failed/);
     const failed = f.registry.all().at(-1)!;
     assert.equal(failed.status, 'failed');
-    assert.equal(failed.streamId, 7); assert.equal(failed.topic, 'old');
+    assert.equal(failed.roomId, '!old:test');
     assert.deepEqual(files.map(p => readFileSync(p, 'utf8')), originals);
-    assert.deepEqual(f.subscriptions, [[42, home.streamName], [42, elsewhere.streamName]]);
+    assert.deepEqual(f.subscriptions, [[A, home.roomId], [A, elsewhere.roomId]]);
     undo.forEach(fn => fn()); f.state.failLaunch = false;
     if (codex) f.state.panes = ['Ask Codex to do anything'];
     assert.match((await f.run(`spawn ${model} name=scout`, home, 2)).content, /Revived/);
     const revived = f.registry.alive()[0];
-    for (const key of ['botUserId', 'botEmail', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) {
+    for (const key of ['botUserId', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) {
       assert.equal(revived[key], before[key], key);
     }
-    assert.equal(revived.streamId, 7);
+    assert.equal(revived.roomId, '!old:test');
   });
 }
 
@@ -468,7 +477,7 @@ test('new identity records creator, but an orphan pre-existing bot does not gran
   for (const existingBot of [false, true]) {
     const f = fixture(); f.state.existingBot = existingBot;
     await f.run('spawn sonnet-5-5 name=scout', home, 2);
-    assert.equal(f.registry.alive()[0].spawnedBy?.userId, existingBot ? undefined : 2);
+    assert.equal(f.registry.alive()[0].spawnedBy?.userId, existingBot ? undefined : uid(2));
   }
 });
 
@@ -476,10 +485,10 @@ test('failed rehome removes staged home files that did not previously exist', as
   t.mock.method(console, 'error', () => {});
   const f = fixture(); const before = f.prior(); f.state.failLaunch = true;
   await f.run('spawn sonnet-5-5 name=scout', elsewhere);
-  for (const file of ['mcpl-bridge.json', 'zulip-state/filters.json', 'seed.md']) {
+  for (const file of ['mcpl-bridge.json', 'matrix.json', 'seed.md']) {
     assert.equal(await f.host.exists(join(before.handDir, file)), false);
   }
-  assert.equal(f.registry.all().at(-1)!.streamId, 7);
+  assert.equal(f.registry.all().at(-1)!.roomId, '!old:test');
 });
 
 for (const effort of [undefined, 'medium', 'default']) test(`legacy unsuffixed revival with effort=${effort ?? 'inherited'} preserves identity`, async () => {
@@ -488,9 +497,9 @@ for (const effort of [undefined, 'medium', 'default']) test(`legacy unsuffixed r
   assert.match((await f.run(`spawn sonnet-5-5 name=scout${effort ? ` effort=${effort}` : ''}`)).content, /Revived/);
   const e = f.registry.alive()[0];
   const abbr = effort === 'default' ? 'd' : effort === 'medium' ? 'med' : 'h';
-  assert.deepEqual(f.renames, effort ? [[42, `[cc-sonnet-5-5/${abbr}] Scout`]] : []);
+  assert.deepEqual(f.renames, effort ? [[A, 'CC sonnet-5-5 Scout']] : []);
   assert.equal(e.effort, effort === 'default' ? undefined : effort ?? 'high');
-  for (const field of ['botUserId', 'botEmail', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) assert.equal(e[field], before[field], field);
+  for (const field of ['botUserId', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) assert.equal(e[field], before[field], field);
   assert.equal(f.registry.latestFor(before.personaName), e);
   assert.equal(f.registry.latestFor('[cc-sonnet-5-5/low] Scout'), e);
   assert.equal(f.registry.findAlive('[cc-sonnet-5-5/xh] Scout'), e);
@@ -509,8 +518,8 @@ test('Codex live effort-only change renames without changing model or identity',
   assert.match((await f.run('model scout gpt-6-sol effort=medium')).content, /without stopping/);
   assert.equal(f.e.model, before.model);
   assert.equal(f.e.effort, 'medium');
-  assert.deepEqual(f.renames, [[42, '[cx-gpt-6-sol/med] Scout']]);
-  for (const field of ['botUserId', 'botEmail', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) assert.equal(f.e[field], before[field], field);
+  assert.deepEqual(f.renames, [[A, 'Codex Scout']]);
+  for (const field of ['botUserId', 'tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) assert.equal(f.e[field], before[field], field);
 });
 
 for (const failRename of [false, true]) test(`effort-only revival rename failure=${failRename} preserves launch truth`, async () => {
@@ -543,8 +552,8 @@ for (const user of [1, 9]) test(`user ${user} renames a live hand without touchi
   const bridge = readFileSync(bridgePath, 'utf8'); const seed = readFileSync(e.seedFile, 'utf8');
   const launchCount = f.launches.length; const subscriptionCount = f.subscriptions.length;
   const result = await f.run('rename scout Pathfinder', home, user);
-  assert.equal(result.content, 'Renamed **[cc-sonnet-5-5] Scout** to **[cc-sonnet-5-5] Pathfinder**. Old names remain aliases; same bot, session, workdir and conversation.');
-  assert.deepEqual(f.renames.at(-1), [42, '[cc-sonnet-5-5] Pathfinder']);
+  assert.equal(result.content, 'Renamed **[cc-sonnet-5-5] Scout** to **[cc-sonnet-5-5] Pathfinder**. Old names remain aliases; same Matrix user, session, workdir and conversation.');
+  assert.deepEqual(f.renames.at(-1), [A, 'CC sonnet-5-5 Pathfinder']);
   const { personaName, friendlyName, nameAliases, ...unchanged } = e;
   const { personaName: _oldName, ...original } = before;
   assert.deepEqual(unchanged, original, 'only three display/alias fields change');
@@ -552,7 +561,7 @@ for (const user of [1, 9]) test(`user ${user} renames a live hand without touchi
   assert.equal(f.state.running, true); assert.equal(f.launches.length, launchCount);
   assert.equal(f.subscriptions.length, subscriptionCount); assert.deepEqual(f.keys, []); assert.deepEqual(f.texts, []);
   assert.equal(readFileSync(bridgePath, 'utf8'), bridge); assert.equal(readFileSync(e.seedFile, 'utf8'), seed);
-  assert.equal(JSON.parse(bridge).servers.zulip.transport.env.ZULIP_SESSION_ID, before.tmuxSession);
+  assert.equal(JSON.parse(bridge).servers.matrix.transport.env.MATRIX_MCP_CONFIG, join(before.handDir, 'matrix.json'));
   assert.deepEqual(history, historical, 'earlier launch entry untouched');
   for (const target of ['Pathfinder', 'scout', before.personaName]) assert.equal(f.registry.findAlive(target), e);
   assert.match((await f.run('list')).content, /Pathfinder/);
@@ -572,9 +581,9 @@ for (const alias of ['Pathfinder', 'scout', 'Scout']) test(`stopped rename and r
   const current = f.registry.alive()[0];
   assert.equal(current.personaName, '[cc-opus-5-5/med] Pathfinder');
   assert.equal(current.suffix, 'scout'); assert.equal(current.friendlyName, 'Pathfinder');
-  for (const key of ['botUserId', 'botEmail', 'tmuxSession', 'handDir', 'workDir', 'sessionId'] as const) assert.equal(current[key], before[key], key);
-  assert.equal(current.topic, 'new'); assert.equal(f.launches[0].resume, true);
-  assert.equal(JSON.parse(readFileSync(join(current.handDir, 'mcpl-bridge.json'), 'utf8')).servers.zulip.transport.env.ZULIP_SESSION_ID, before.tmuxSession);
+  for (const key of ['botUserId', 'tmuxSession', 'handDir', 'workDir', 'sessionId'] as const) assert.equal(current[key], before[key], key);
+  assert.equal(current.roomId, '!new:test'); assert.equal(f.launches[0].resume, true);
+  assert.equal(JSON.parse(readFileSync(join(current.handDir, 'mcpl-bridge.json'), 'utf8')).servers.matrix.transport.env.MATRIX_MCP_CONFIG, join(before.handDir, 'matrix.json'));
   assert.deepEqual(e, renamedHistory, 'revival appends rather than rewriting old history');
   assert.equal(f.registry.renamedHands(before.personaName)[0], current);
   assert.equal(f.registry.findAlive('Pathfinder'), current); assert.equal(f.registry.findAlive('scout'), current);
@@ -591,7 +600,7 @@ for (const engine of ['claude', 'codex'] as const) test(`${engine} live model/ef
   assert.equal(f.e.personaName, engine === 'claude' ? '[cc-opus-5-5/h] Pathfinder' : '[cx-gpt-6-1-terr/med] Pathfinder');
   for (const target of ['scout', 'Pathfinder', before.personaName, customName]) assert.equal(f.registry.findAlive(target), f.e);
   assert.equal(f.state.running, true); assert.equal(f.launches.length, 0);
-  for (const key of ['tmuxSession', 'workDir', 'handDir', 'botEmail', 'sessionId'] as const) assert.equal(f.e[key], before[key]);
+  for (const key of ['tmuxSession', 'workDir', 'handDir', 'sessionId'] as const) assert.equal(f.e[key], before[key]);
 });
 
 test('repeated and case-only renames retain every old alias without duplicates', async () => {
@@ -608,21 +617,21 @@ for (const user of [2, 9, 10]) test(`rename respects configured owner and creato
   const result = await f.run('rename scout Pathfinder', home, user);
   if (user === 10) assert.match(result.content, /Renamed/);
   else {
-    assert.match(result.content, /Only this hand's creator \(user 1\) or the owner \(user 10\) may rename it.*creatorOnlyControls is enabled/);
+    assert.match(result.content, /Only this hand's creator \(@u1:test\) or the owner \(@u10:test\) may rename it.*creatorOnlyControls is enabled/);
     assert.deepEqual(e, before); assert.deepEqual(f.renames, []);
   }
 });
 
 test('strict mode: unknown historical creator stays unknown; only owner may rename', async () => {
   const f = fixture(); const e = f.prior({ spawnedBy: undefined });
-  assert.match((await f.run('rename scout Pathfinder')).content, /creator \(user unknown\)/);
+  assert.match((await f.run('rename scout Pathfinder')).content, /creator \(unknown\)/);
   assert.match((await f.run('rename scout Pathfinder', home, 9)).content, /Renamed/);
   assert.equal(e.spawnedBy, undefined);
 });
 
 for (const status of ['alive', 'reaped', 'failed', 'cleanup', 'provisioning'] as const) test(`rename rejects another ${status} hand's current name, suffix and aliases`, async () => {
   const f = live(); const before = structuredClone(f.e);
-  f.prior({ suffix: 'other', personaName: '[cc-opus-5-5/h] Taken', friendlyName: 'Taken', nameAliases: ['Reserved'], tmuxSession: 'cc-other', botUserId: 43, status });
+  f.prior({ suffix: 'other', personaName: '[cc-opus-5-5/h] Taken', friendlyName: 'Taken', nameAliases: ['Reserved'], tmuxSession: 'cc-other', botUserId: B, status });
   for (const name of ['TAKEN', 'Other', 'reserved', 'cc-other']) {
     assert.match((await f.run(`rename scout ${name}`)).content, /Name collision/);
   }
@@ -630,7 +639,7 @@ for (const status of ['alive', 'reaped', 'failed', 'cleanup', 'provisioning'] as
 });
 
 test('unrenamed bracket friendly name is reserved even when different from suffix', async () => {
-  const f = live(); f.prior({ suffix: 'other', personaName: '[cc-opus-5-5] Taken', tmuxSession: 'cc-other', botUserId: 43 });
+  const f = live(); f.prior({ suffix: 'other', personaName: '[cc-opus-5-5] Taken', tmuxSession: 'cc-other', botUserId: B });
   assert.match((await f.run('rename scout Taken')).content, /Name collision/);
 });
 
@@ -644,7 +653,7 @@ test('rename refuses provisioning and missing bot without PATCH or state mutatio
 
 test('rename failure leaves names, aliases and every continuity field unchanged', async () => {
   const f = live(); const before = structuredClone(f.e); f.state.failRename = true;
-  assert.equal((await f.run('rename scout Pathfinder')).content, 'Could not rename the Zulip bot; registry name and aliases unchanged. Try again.');
+  assert.equal((await f.run('rename scout Pathfinder')).content, 'Could not rename the Matrix user; registry name and aliases unchanged. Try again.');
   assert.deepEqual(f.e, before); assert.deepEqual(f.renames, []); assert.deepEqual(f.keys, []);
   assert.equal(f.registry.findAlive('Pathfinder'), undefined);
 });
@@ -654,7 +663,7 @@ test('rename rejects invalid characters/length and enforces the complete 49-char
   for (const bad of ['bad_name', 'bad.name', 'bad!', 'a'.repeat(25), 'дві']) {
     assert.match((await f.run(`rename scout ${bad}`)).content, /bad name/);
   }
-  assert.equal((await f.run(`rename scout ${'a'.repeat(20)}`)).content, 'Hand name too long — Zulip persona must be at most 49 characters.');
+  assert.equal((await f.run(`rename scout ${'a'.repeat(20)}`)).content, 'Hand name too long — Matrix persona must be at most 49 characters.');
   assert.deepEqual(f.renames, []);
   assert.match((await f.run(`rename scout ${'a'.repeat(19)}`)).content, /Renamed/);
   assert.equal(e.personaName.length, 49);
@@ -687,13 +696,13 @@ test('effort-only Codex menu flow preserves custom name', async () => {
   assert.equal(f.e.personaName, '[cx-gpt-6-1-terr/med] Pathfinder');
 });
 
-test('rename via full mention works in a DM, and unknown or ambiguous targets do not PATCH', async () => {
+test('rename via Matrix id works in a direct chat, and unknown or ambiguous targets do not PATCH', async () => {
   const f = live();
   assert.equal((await f.run('rename missing Guide')).content, 'No hand matches `missing` — try `list`.');
   assert.deepEqual(f.renames, []);
-  const result = await f.run('rename @**[cc-sonnet-5-5] Scout** Pathfinder', { kind: 'dm', userIds: [1] });
+  const result = await f.run(`rename ${A} Pathfinder`, { kind: 'dm', roomId: '!dm:test', userIds: [uid(1)] });
   assert.match(result.content, /Renamed/);
-  f.prior({ suffix: 'scout', personaName: '[cc-opus-5-5] Scout', tmuxSession: 'cc-another', botUserId: 43 });
+  f.prior({ suffix: 'scout', personaName: '[cc-opus-5-5] Scout', tmuxSession: 'cc-another', botUserId: B });
   const count = f.renames.length;
   assert.equal((await f.run('rename scout Guide')).content, 'Ambiguous hand name — use a target shown by `list` or `list stopped`; nothing was changed.');
   assert.equal(f.renames.length, count);
@@ -710,10 +719,10 @@ for (const alias of ['Pathfinder', 'scout']) test(`renamed rehome/model revival 
 test('rename rejects tmux/suffix overlap; exact cc-scout revival preserves C', async () => {
   const f = fixture(); const a = f.prior();
   const c = f.prior({ suffix: 'cc-scout', personaName: '[cc-sonnet-5-5] cc-scout', tmuxSession: 'cc-cc-scout',
-    botUserId: 43, botEmail: 'cc-cc-scout-bot@x', sessionId: 'cccccccc-1234-1234-1234-123456789abc', spawnedBy: { userId: 2, username: 'C' } });
+    botUserId: B, sessionId: 'cccccccc-1234-1234-1234-123456789abc', spawnedBy: { userId: uid(2), username: 'C' } });
   const before = structuredClone(a);
   assert.match((await f.run('rename cc-scout Guide', home, 9)).content, /Ambiguous/);
-  assert.match((await f.run(`rename ${a.botEmail} Guide`, home, 9)).content, /Name collision/);
+  assert.match((await f.run(`rename ${a.botUserId} Guide`, home, 9)).content, /Name collision/);
   assert.deepEqual(a, before); assert.deepEqual(f.renames, []);
   assert.match((await f.run('spawn sonnet-5-5 name=cc-scout', home, 2)).content, /Revived/);
   assert.equal(f.launches[0].sessionId, c.sessionId);
@@ -723,7 +732,7 @@ test('rename rejects tmux/suffix overlap; exact cc-scout revival preserves C', a
 test('rename rejects shared suffix; exact opus scout revival preserves B', async () => {
   const f = fixture(); const a = f.prior();
   const b = f.prior({ personaName: '[cc-opus-5-5] Scout', model: 'claude-opus-5-5', tmuxSession: 'cc-opus-scout',
-    botUserId: 43, botEmail: 'opus-scout-bot@x', sessionId: 'bbbbbbbb-1234-1234-1234-123456789abc', spawnedBy: { userId: 2, username: 'B' } });
+    botUserId: B, sessionId: 'bbbbbbbb-1234-1234-1234-123456789abc', spawnedBy: { userId: uid(2), username: 'B' } });
   assert.match((await f.run('rename cc-scout Guide')).content, /Name collision/);
   assert.equal(a.friendlyName, undefined); assert.deepEqual(f.renames, []);
   assert.match((await f.run('spawn opus-5-5 name=scout', home, 2)).content, /Revived/);
@@ -736,10 +745,10 @@ test('rename rejects shared suffix; exact opus scout revival preserves B', async
 for (const selection of ['exact', 'legacy', 'history'] as const) test(`${selection} spawn selection: exact identities win, unqualified ties refuse`, async () => {
   const f = fixture();
   f.prior({ suffix: 'other', personaName: '[cc-sonnet-5-5/h] Guide', tmuxSession: 'cc-other', friendlyName: 'Guide', nameAliases: ['scout'],
-    botEmail: 'other-bot@x', spawnedBy: { userId: 1, username: 'A' } });
+    spawnedBy: { userId: uid(1), username: 'A' } });
   const b = f.prior({ personaName: selection === 'legacy' ? 'Claude-Code-opus-5-5-scout' : `[cc-${selection === 'exact' ? 'opus-5-5' : 'haiku-4-5'}] Scout`,
     nameScheme: selection === 'legacy' ? undefined : 'bracket-v1', model: selection === 'history' ? 'claude-haiku-4-5' : 'claude-opus-5-5',
-    tmuxSession: 'cc-b-scout', botUserId: 43, botEmail: 'b-bot@x', sessionId: 'bbbbbbbb-1234-1234-1234-123456789abc', spawnedBy: { userId: 2, username: 'B' } });
+    tmuxSession: 'cc-b-scout', botUserId: B, sessionId: 'bbbbbbbb-1234-1234-1234-123456789abc', spawnedBy: { userId: uid(2), username: 'B' } });
   const result = await f.run('spawn opus-5-5 name=scout', home, 2);
   if (selection === 'history') {
     assert.match(result.content, /Ambiguous/);
@@ -754,8 +763,8 @@ for (const selection of ['exact', 'legacy', 'history'] as const) test(`${selecti
 test('exact legacy Claude-Code revival ignores another model with the same suffix', async () => {
   const f = fixture();
   const legacy = f.prior({ personaName: 'Claude-Code-sonnet-5-5-scout', nameScheme: undefined, tmuxSession: 'cc-sonnet-5-5-scout' });
-  f.prior({ personaName: '[cc-opus-5-5] Scout', model: 'claude-opus-5-5', tmuxSession: 'cc-opus-scout', botUserId: 43, botEmail: 'opus-bot@x',
-    sessionId: 'bbbbbbbb-1234-1234-1234-123456789abc', spawnedBy: { userId: 2, username: 'B' } });
+  f.prior({ personaName: '[cc-opus-5-5] Scout', model: 'claude-opus-5-5', tmuxSession: 'cc-opus-scout', botUserId: B,
+    sessionId: 'bbbbbbbb-1234-1234-1234-123456789abc', spawnedBy: { userId: uid(2), username: 'B' } });
   assert.match((await f.run('spawn sonnet-5-5 name=scout')).content, /Revived/);
   assert.equal(f.launches[0].sessionId, legacy.sessionId);
   assert.equal(f.launches[0].tmuxSession, legacy.tmuxSession);
@@ -768,22 +777,24 @@ for (const patch of [
   { friendlyName: 'cc-scout' }, { nameAliases: ['cc-scout'] },
 ] as Partial<BotEntry>[]) test(`rename checks all resulting names against another hand: ${JSON.stringify(patch)}`, async () => {
   const f = fixture(); const a = f.prior(); const before = structuredClone(a);
-  f.prior({ suffix: 'other', personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: 43, botEmail: 'other-bot@x', ...patch });
-  assert.match((await f.run(`rename ${a.botEmail} Guide`)).content, /Name collision/);
+  f.prior({ suffix: 'other', personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: B, ...patch });
+  assert.match((await f.run(`rename ${a.botUserId} Guide`)).content, /Name collision/);
   assert.deepEqual(a, before); assert.deepEqual(f.renames, []);
 });
 
 test('a resulting old alias is also checked for collisions', async () => {
   const f = fixture(); const a = f.prior({ friendlyName: 'Scout', nameAliases: ['Reserved'] });
-  f.prior({ suffix: 'reserved', personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: 43, botEmail: 'other-bot@x' });
-  assert.match((await f.run(`rename ${a.botEmail} Guide`)).content, /Name collision/);
+  f.prior({ suffix: 'reserved', personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: B });
+  assert.match((await f.run(`rename ${a.botUserId} Guide`)).content, /Name collision/);
   assert.deepEqual(f.renames, []);
 });
 
-for (const prefix of ['@**', '@_**']) for (const id of [42, 43]) test(`stop ${prefix}name|${id}** keeps upstream mention handling and cannot stop another ID (M2)`, async () => {
+// Zulip's `@**name|id**` guard, in Matrix terms: a Matrix id selects exactly that user, never a hand
+// whose localpart or name merely reads the same.
+for (const target of ['@cc-ghost:test', '@cc-scout:elsewhere.test', '@scout:test', '@cc-other:test']) test(`stop ${target} cannot stop a hand with another Matrix id (M2)`, async () => {
   const f = live();
-  const other = f.prior({ suffix: 'other', personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: 43, status: 'alive' });
-  assert.match((await f.run(`stop ${prefix}${f.e.personaName}|${id}**`)).content, /No running hand matches/);
+  const other = f.prior({ suffix: 'other', personaName: '[cc-opus-5-5] Other', tmuxSession: 'cc-other', botUserId: B, status: 'alive' });
+  assert.match((await f.run(`stop ${target}`)).content, /No running hand matches/);
   assert.equal(f.e.status, 'alive'); assert.equal(other.status, 'alive'); assert.equal(f.state.running, true);
 });
 
@@ -808,9 +819,9 @@ for (const creatorOnlyControls of [undefined, false, true]) for (const ownerUser
     assert.equal(f.keys.length - count, restricted ? 0 : 1);
     await f.run('stop scout');
     assert.match((await f.run('spawn sonnet-5-5 name=scout', elsewhere, 2)).content, restricted ? /Only this hand's creator/ : /Revived/);
-    assert.equal(f.registry.all().at(-1)!.spawnedBy?.userId, 1);
+    assert.equal(f.registry.all().at(-1)!.spawnedBy?.userId, uid(1));
     // Rename/model now follow the same policy as the legacy controls.
-    assert.match((await f.run(`rename ${e.botEmail} Guide`, home, 2)).content, restricted ? /Only this hand's creator/ : /Renamed/);
+    assert.match((await f.run(`rename ${e.botUserId} Guide`, home, 2)).content, restricted ? /Only this hand's creator/ : /Renamed/);
     await f.run('stop scout');
     assert.match((await f.run('spawn opus-5-5 name=scout', home, 2)).content, restricted ? /Only this hand's creator/ : /Revived/);
   });
@@ -860,7 +871,7 @@ for (const command of ['spawn opus-5-5 name=scout', 'spawn sonnet-5-5 name=scout
     assert.notEqual(current.personaName, oldName);
     assert.ok(current.nameAliases?.includes(oldName));
     assert.equal(f.registry.findAlive(oldName), current);
-    assert.match((await f.run(`stop @**${oldName}**`)).content, /Stopped/);
+    assert.match((await f.run(`stop ${oldName}`)).content, /Stopped/);
     assert.match((await f.run('spawn sonnet-5-5 name=scout')).content, /Revived/);
     assert.ok(f.registry.alive()[0].nameAliases?.includes(oldName), 'aliases survive every launch');
   });
@@ -887,14 +898,14 @@ test('collaborative controls open model-menu answers to allowed noncreators', as
   assert.match((await f.run('answer scout 6', home, 2)).content, /without stopping/);
   assert.ok(f.keys.length > before); assert.equal(f.renames.length, 1);
   assert.equal(f.e.model, 'gpt-6.1-terra');
-  assert.equal(f.e.spawnedBy?.userId, 1);
+  assert.equal(f.e.spawnedBy?.userId, uid(1));
 });
 
 for (const overlap of ['session', 'alias']) test(`a running renamed hand's ${overlap} does not steal an exact revival`, async t => {
   const f = fixture();
   const a = f.prior({ status: 'alive', friendlyName: 'Guide', nameAliases: overlap === 'alias' ? ['cc-scout'] : ['scout'] });
   const c = f.prior({ suffix: 'cc-scout', personaName: '[cc-sonnet-5-5] cc-scout', tmuxSession: 'cc-cc-scout',
-    botUserId: 43, botEmail: 'cc-cc-scout-bot@x', sessionId: 'cccccccc-1234-1234-1234-123456789abc', spawnedBy: { userId: 2, username: 'C' } });
+    botUserId: B, sessionId: 'cccccccc-1234-1234-1234-123456789abc', spawnedBy: { userId: uid(2), username: 'C' } });
   const deps = (f.actions as unknown as { d: import('../src/actions.js').ActionDeps }).d;
   t.mock.method(deps.tmux, 'hasSession', async (name: string) => name === a.tmuxSession);
   assert.match((await f.run('spawn sonnet-5-5 name=cc-scout', home, 2)).content, /Revived/);
@@ -908,8 +919,8 @@ test('Claude 2.1.323 end-to-end: full menu posted, numeric Fable snapshot reopen
   const replay = claude323Replay(f.keys, f.texts);
   Object.assign(f.tmux, replay.tmux);
   assert.match((await f.run('model scout', elsewhere)).content, /menu posted/);
-  assert.equal(f.posts[0].streamName, 'cc-hands');
-  assert.equal(f.posts[0].topic, 'old');
+  assert.equal(f.posts[0].roomName, 'cc-hands');
+  assert.equal(f.posts[0].roomId, '!old:test');
   for (const row of ['2. Opus', '3. Fable', '4. Sonnet ✔', '5. Haiku']) assert.ok(f.posts[0].content.includes(row), row);
   assert.doesNotMatch(f.posts[0].content, /More entries/);
   assert.deepEqual(f.e.pendingModelMenu!.options.map(o => [o.number, o.model]), [
@@ -956,7 +967,7 @@ for (const creatorOnlyControls of [undefined, false, true]) for (const ownerUser
   for (const adopted of [false, true]) for (const user of [1, 2, 10]) {
     test(`rename/model policy: strict=${creatorOnlyControls}, owner=${ownerUserId}, adopted=${adopted}, caller=${user}`, async () => {
       const config = { creatorOnlyControls, ownerUserId };
-      const spawnedBy = adopted ? undefined : { userId: 1, username: 'Creator' };
+      const spawnedBy = adopted ? undefined : { userId: uid(1), username: 'Creator' };
       const allowed = !creatorOnlyControls || (!adopted && user === 1) || user === ownerUserId || (adopted && ownerUserId == null);
       for (const operation of ['rename', 'model', 'answer', 'shortcut', 'cancel', 'revive', 'rehome']) {
         const revival = operation === 'revive' || operation === 'rehome';
@@ -987,7 +998,7 @@ for (const creatorOnlyControls of [undefined, false, true]) for (const ownerUser
           assert.match(result.content, operation === 'rename' ? /Renamed/ : operation === 'cancel' ? /cancelled/ : revival ? /Revived/ : /without stopping/, operation);
           const current = f.registry.alive()[0];
           if (!['rename', 'cancel'].includes(operation)) assert.equal(current.model, 'claude-opus-5-5', operation);
-          if (operation === 'rehome') assert.equal(current.streamId, elsewhere.streamId);
+          if (operation === 'rehome') assert.equal(current.roomId, elsewhere.roomId);
           if (operation === 'cancel') assert.equal(current.pendingModelMenu, undefined);
           assert.deepEqual(current.spawnedBy, spawnedBy, operation);
           const persisted = new Registry(join(f.dir, 'registry.json')); persisted.load();
@@ -999,13 +1010,13 @@ for (const creatorOnlyControls of [undefined, false, true]) for (const ownerUser
   }
 }
 
-for (const creatorOnlyControls of [false, true]) for (const denial of ['user', 'stream', 'owner']) {
+for (const creatorOnlyControls of [false, true]) for (const denial of ['user', 'room', 'owner']) {
   test(`rename/model cannot bypass ${denial} allow-list (strict=${creatorOnlyControls})`, async () => {
-    const f = live('claude', { creatorOnlyControls, ownerUserId: 10, allowedStreams: ['cc-hands'] });
+    const f = live('claude', { creatorOnlyControls, ownerUserId: 10, allowedRooms: [home.roomId] });
     f.e.pendingModelMenu = { options: [{ number: 2, label: 'Opus 5.5', model: 'claude-opus-5-5' }], postedAt: '2000-01-01T00:00:00Z' };
     const user = denial === 'owner' ? 10 : denial === 'user' ? 99 : 1;
-    if (denial === 'owner') f.config.allowedUsers = [1, 2];
-    const where = denial === 'stream' ? elsewhere : home;
+    if (denial === 'owner') f.config.allowedUsers = [1, 2].map(uid);
+    const where = denial === 'room' ? elsewhere : home;
     const before = structuredClone(f.registry.all());
     for (const command of ['rename scout Guide', 'model scout opus-5-5', 'answer scout 2', '2', 'spawn opus-5-5 name=scout']) {
       assert.match((await f.run(command, where, user)).content, /Not authorized:.*allow-listed/);
@@ -1016,7 +1027,7 @@ for (const creatorOnlyControls of [false, true]) for (const denial of ['user', '
   });
 }
 
-for (const where of [elsewhere, { kind: 'dm', userIds: [1, 9] } as Where]) {
+for (const where of [elsewhere, { kind: 'dm', roomId: '!dm:test', userIds: [uid(1), uid(9)] } as Where]) {
   test(`peek here uses invocation reply routing in ${where.kind}; default remains private`, async () => {
     const f = live();
     f.state.panes = ['top\nsecond\nlast ``` fence\n'];
@@ -1060,7 +1071,7 @@ for (const existingBot of [false, true]) test(`bot creation provenance persists 
   assert.match((await f.run('spawn sonnet-5-5 name=scout')).content, /Spawned/);
   const first = f.registry.alive()[0];
   assert.equal(first.botCreatedBySpawner, !existingBot);
-  assert.equal(first.spawnedBy?.userId, existingBot ? undefined : 1);
+  assert.equal(first.spawnedBy?.userId, existingBot ? undefined : uid(1));
   const transcript = transcriptPath(f.config.agentsHome, first.workDir!, first.sessionId);
   mkdirSync(dirname(transcript), { recursive: true }); writeFileSync(transcript, '{}\n');
   f.registry.update(first, { status: 'reaped' }); f.state.running = false; f.state.existingBot = true;
@@ -1071,14 +1082,14 @@ for (const existingBot of [false, true]) test(`bot creation provenance persists 
 
 
 // Round 3 regressions: execute real parsed commands, with real workspace and
-// transcript files. Only the external Zulip/terminal boundary is simulated.
+// transcript files. Only the external Matrix/terminal boundary is simulated.
 for (const source of ['exact', 'list', 'stop hint'] as const) for (const rehome of [false, true]) {
   test(`legacy same-suffix pair: ${source} revives ${rehome ? 'in a new home' : 'at home'} without losing identity or memory`, async () => {
     const f = fixture();
     const a = f.prior({ personaName: 'Claude-Code-opus-5-5-scout', model: 'claude-opus-5-5',
-      nameScheme: undefined, tmuxSession: 'cc-opus-5-5-scout', botEmail: 'opus@offline' });
+      nameScheme: undefined, tmuxSession: 'cc-opus-5-5-scout' });
     const b = f.prior({ personaName: 'Claude-Code-sonnet-5-5-scout', nameScheme: undefined,
-      tmuxSession: 'cc-sonnet-5-5-scout', botUserId: 43, botEmail: 'sonnet@offline',
+      tmuxSession: 'cc-sonnet-5-5-scout', botUserId: B,
       sessionId: 'bbbbbbbb-1234-1234-1234-123456789abc' });
     const untouched = structuredClone(b);
     let command = 'spawn opus-5-5 name=scout';
@@ -1093,8 +1104,8 @@ for (const source of ['exact', 'list', 'stop hint'] as const) for (const rehome 
     }
     assert.match((await f.run(command, rehome ? elsewhere : home)).content, /Revived/);
     const revived = f.registry.alive()[0];
-    for (const field of ['tmuxSession', 'botUserId', 'botEmail', 'sessionId', 'handDir', 'workDir'] as const) assert.equal(revived[field], a[field], field);
-    assert.equal(revived.topic, rehome ? elsewhere.topic : home.topic);
+    for (const field of ['tmuxSession', 'botUserId', 'sessionId', 'handDir', 'workDir'] as const) assert.equal(revived[field], a[field], field);
+    assert.equal(revived.roomId, rehome ? elsewhere.roomId : home.roomId);
     assert.equal(f.launches[0].resume, true);
     assert.equal(f.registry.currentHands().length, 2);
     assert.deepEqual(b, untouched);
@@ -1111,7 +1122,7 @@ test('normal spawn cannot create the tmux/suffix collision from review case B', 
   assert.equal(existsSync(join(f.config.handsDir, 'cc-cc-scout')), false);
 });
 
-for (const field of ['suffix', 'nameAliases', 'botEmail', 'personaName'] as const) {
+for (const field of ['suffix', 'nameAliases', 'personaName'] as const) {
   test(`fresh generated tmux must not collide with another hand's ${field}`, async () => {
     const f = fixture();
     const a = f.prior({ [field]: field === 'nameAliases' ? ['cc-fresh'] : 'cc-fresh' });
@@ -1124,7 +1135,7 @@ for (const field of ['suffix', 'nameAliases', 'botEmail', 'personaName'] as cons
 
 test('a tie between exact personas refuses; explicit listed targets still revive', async () => {
   const f = fixture(); const a = f.prior();
-  f.prior({ tmuxSession: 'cc-second', botUserId: 43, botEmail: 'second@offline' });
+  f.prior({ tmuxSession: 'cc-second', botUserId: B });
   const before = structuredClone(f.registry.all());
   assert.match((await f.run('spawn sonnet-5-5 name=scout')).content, /Ambiguous/);
   assert.deepEqual(f.registry.all(), before); assert.deepEqual(f.launches, []);
@@ -1135,7 +1146,7 @@ test('a tie between exact personas refuses; explicit listed targets still revive
 for (const selected of ['a', 'c']) test(`imported case B: ${selected} remains revivable/rehomeable via its listed target and stop hint`, async () => {
   const f = fixture(); const a = f.prior();
   const c = f.prior({ suffix: 'cc-scout', personaName: '[cc-sonnet-5-5] cc-scout', tmuxSession: 'cc-cc-scout',
-    nameAliases: ['scout'], botUserId: 43, botEmail: 'other@offline', sessionId: 'cccccccc-1234-1234-1234-123456789abc' });
+    nameAliases: ['scout'], botUserId: B, sessionId: 'cccccccc-1234-1234-1234-123456789abc' });
   const e = selected === 'a' ? a : c;
   const target = f.registry.commandTarget(e);
   assert.ok((await f.run('list stopped')).content.includes(`(\`${target}\`)`));
@@ -1148,17 +1159,17 @@ for (const selected of ['a', 'c']) test(`imported case B: ${selected} remains re
   assert.equal(f.registry.currentHands().length, 2);
 });
 
-for (const answer of ['answer scout 2', 'answer cc-scout-bot@x 2', '2']) {
+for (const answer of ['answer scout 2', `answer ${A} 2`, '2']) {
   test(`model menu continuation with colliding tmux: ${answer}`, async t => {
     const f = live();
     // The shortcut also has to survive BOTH ordinary names being ambiguous.
     f.prior({ suffix: 'cc-scout', personaName: '[cc-sonnet-5-5] cc-scout', tmuxSession: 'cc-cc-scout',
-      nameAliases: answer === '2' ? ['scout'] : [], botEmail: 'other@offline', botUserId: 43 });
+      nameAliases: answer === '2' ? ['scout'] : [], botUserId: B });
     const sessions: string[] = [];
     const sendText = f.tmux.sendText.bind(f.tmux);
     t.mock.method(f.tmux, 'sendText', async (session, text) => { sessions.push(session); await sendText(session, text); });
     f.state.panes = ['? for shortcuts', 'Select model\n❯ 1. Sonnet 5.5\n  2. Opus 5.5'];
-    assert.match((await f.run(`model ${f.e.botEmail}`)).content, /menu posted/);
+    assert.match((await f.run(`model ${f.e.botUserId}`)).content, /menu posted/);
     const hint = f.posts[0].content.match(/`answer ([^ ]+) <number>`/)![1];
     assert.deepEqual(f.registry.matchingHands(hint), [f.e]);
     f.state.panes = ['? for shortcuts', CLAUDE_CONFIRM, CLAUDE_CHANGED]; f.state.capture = 0;
@@ -1179,7 +1190,7 @@ test('missing reserved target and overlong fresh name cannot provision anything'
 
 for (const pane of [ASK_AFTER_MODEL, PERMISSION_AFTER_MODEL]) test('dialog, rescan and press hints use an unambiguous reserved target', async () => {
   const f = live();
-  f.prior({ tmuxSession: 'cc-other', suffix: 'cc-scout', nameAliases: ['scout'], botEmail: 'other@offline', botUserId: 43 });
+  f.prior({ tmuxSession: 'cc-other', suffix: 'cc-scout', nameAliases: ['scout'], botUserId: B });
   f.state.panes = [pane];
   await f.run('rescan');
   assert.match(f.posts.at(-1)!.content, /answer hand:cc-scout /);
@@ -1204,7 +1215,7 @@ test('reserved hand: prefix is case-insensitive and never falls back to alias ma
   const f = fixture();
   const y = f.prior();
   const x = f.prior({ tmuxSession: 'cc-ranger', suffix: 'ranger', friendlyName: 'ranger', personaName: '[cc-sonnet-5-5] ranger',
-    botEmail: 'ranger-bot@x', botUserId: 43, workDir: join(f.dir, 'ranger-work'), nameAliases: ['hand:cc-scout', 'HAND:cc-scout', 'Hand:CC-SCOUT'] });
+    botUserId: B, workDir: join(f.dir, 'ranger-work'), nameAliases: ['hand:cc-scout', 'HAND:cc-scout', 'Hand:CC-SCOUT'] });
   for (const target of ['hand:cc-scout', 'HAND:cc-scout', 'Hand:cc-scout', 'hAnD:cc%2Dscout']) {
     assert.deepEqual(f.registry.matchingHands(target), [y], target);
   }
@@ -1222,20 +1233,24 @@ test('reserved hand: prefix is case-insensitive and never falls back to alias ma
 });
 
 test('retry before first bot provisioning still requires strict identity checks and records its creator', async t => {
-  const f = fixture(); f.prior({ botUserId: 0, botEmail: '', status: 'failed', spawnedBy: undefined });
+  const f = fixture(); f.prior({ botUserId: '', status: 'failed', spawnedBy: undefined });
   const deps = (f.actions as unknown as { d: import('../src/actions.js').ActionDeps }).d;
-  t.mock.method(deps.provisioner, 'ensure', async (_name, _short, strict) => {
-    assert.equal(strict, true);
-    return { created: true, bot: { userId: 42, email: 'new@offline', apiKey: 'offline' } };
+  // Zulip's strict persona check has no Matrix counterpart (the namespace is exclusive):
+  // the identity asked for is the hand's own localpart and display name.
+  t.mock.method(deps.provisioner, 'ensure', async (displayName: string, localpart: string) => {
+    assert.equal(localpart, 'cc-scout'); assert.equal(displayName, 'CC sonnet-5-5 Scout');
+    return { created: true, bot: { userId: A } };
   });
   await f.run('spawn sonnet-5-5 name=scout');
-  assert.equal(f.registry.alive()[0].spawnedBy?.userId, 1);
+  assert.equal(f.registry.alive()[0].spawnedBy?.userId, uid(1));
 });
 
 
-for (const field of ['botEmail', 'nameAliases'] as const) test(`fresh spawn reserves its future bot email against ${field}`, async () => {
+// Zulip reserved the generated bot-email prefix; the Matrix equivalent is the future user's
+// localpart (handLocalpart of the new tmux name), reserved across names and aliases in any case.
+for (const field of ['nameAliases', 'friendlyName'] as const) test(`fresh spawn reserves its future Matrix localpart against ${field}`, async () => {
   const f = fixture();
-  f.prior({ [field]: field === 'nameAliases' ? ['cc-fresh-bot@offline'] : 'cc-fresh-bot@offline' });
+  f.prior({ [field]: field === 'nameAliases' ? ['CC-FRESH'] : 'Cc-Fresh' });
   const before = structuredClone(f.registry.all());
   assert.match((await f.run('spawn opus-5-5 name=fresh')).content, /Name collision/);
   assert.deepEqual(f.registry.all(), before);

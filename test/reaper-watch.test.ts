@@ -47,9 +47,9 @@ const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 
 function entry(over: Partial<BotEntry> = {}): BotEntry {
   return {
-    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: 100, botEmail: 'b@x', tmuxSession: 'cc-opus-5-5-scout',
-    streamName: 'cc-hands', streamId: 7, topic: 't', handDir: '/x', model: 'claude-opus-5-5', sessionId: 'sess',
-    spawnedBy: { userId: 1, username: 'Tester' }, spawnedAt: ago(1000), lastActivity: ago(1000), status: 'alive', seedFile: '/x/seed.md',
+    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: '@cc-opus-5-5-scout:test', tmuxSession: 'cc-opus-5-5-scout',
+    roomName: 'cc-hands', roomId: '!home:test', handDir: '/x', model: 'claude-opus-5-5', sessionId: 'sess',
+    spawnedBy: { userId: '@tester:test', username: 'Tester' }, spawnedAt: ago(1000), lastActivity: ago(1000), status: 'alive', seedFile: '/x/seed.md',
     firstPostAt: ago(900),
     ...over,
   };
@@ -116,7 +116,7 @@ const PERMISSION_PANE = [
   '──────────────────────────────', ' Bash command', '   │ rm -rf "$X/build"', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', ' Esc to cancel · Tab to amend',
 ].join('\n');
 
-test('watcher: transcript events and dialogs are posted to the home topic', async () => {
+test('watcher: transcript events and dialogs are posted to the home room', async () => {
   const dir = tmp();
   const registry = new Registry(join(dir, 'r.json'));
   const e = entry({ transcriptOffset: 0 });
@@ -144,7 +144,7 @@ test('watcher: transcript events and dialogs are posted to the home topic', asyn
 
   t.panes.set(e.tmuxSession, PERMISSION_PANE);
   await w.sweep();
-  assert.match(posts.out.at(-1)!, /permission prompt.*@\*\*CC Spawner\*\* answer scout <number>/s);
+  assert.match(posts.out.at(-1)!, /permission prompt.*`@CC Spawner answer scout <number>`/s);
   assert.equal(registry.all()[0].pendingQuestion?.questions[0].kind, 'permission');
   await w.sweep();
   const before = posts.out.length;
@@ -156,8 +156,8 @@ test('watcher: transcript events and dialogs are posted to the home topic', asyn
 });
 
 test('reaper: died, idle and silence hints use a unique command target for legacy same-suffix pairs', async () => {
-  const opus = entry({ botUserId: 100 });
-  const sonnet = entry({ personaName: 'Claude-Code-sonnet-5-5-scout', tmuxSession: 'cc-sonnet-5-5-scout', botUserId: 101, botEmail: 'c@x', model: 'claude-sonnet-5-5' });
+  const opus = entry({ botUserId: '@cc-opus-5-5-scout:test' });
+  const sonnet = entry({ personaName: 'Claude-Code-sonnet-5-5-scout', tmuxSession: 'cc-sonnet-5-5-scout', botUserId: '@cc-sonnet-5-5-scout:test', model: 'claude-sonnet-5-5' });
   const run = async (patch: Partial<BotEntry>, prepare: (s: ReturnType<typeof reaperSetup>) => void = () => {}) => {
     const s = reaperSetup({ ...opus, ...patch }, undefined);
     s.registry.add({ ...sonnet });

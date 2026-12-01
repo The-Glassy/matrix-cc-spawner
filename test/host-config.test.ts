@@ -29,7 +29,7 @@ test('SudoHost runs everything through sudo -n -H -u <user>, content via stdin',
   try {
     const h = new SudoHost('cc-agents');
     const work = tmp();
-    const f = join(work, 'deep', 'dir', 'zuliprc');
+    const f = join(work, 'deep', 'dir', 'matrix.json');
     await h.writeFile(f, 'secret=1\n', 0o600);
     assert.equal(readFileSync(f, 'utf8'), 'secret=1\n');
     assert.equal(statSync(f).mode & 0o777, 0o600);
@@ -55,11 +55,13 @@ test('config: template on first run, deny-all warnings, OS split enforced', asyn
   process.env.CC_SPAWNER_CONFIG = cfgPath;
   const { loadConfig } = await import('../src/config.js');
   try {
-    assert.throws(() => loadConfig(), /no zuliprc/);
+    assert.throws(() => loadConfig(), /appserviceFile: nothing at/);
     assert.ok(existsSync(cfgPath), 'template written');
     assert.equal(statSync(cfgPath).mode & 0o777, 0o600);
-    writeFileSync(join(dir, 's.rc'), '[api]\nemail=a\nkey=b\nsite=https://x\n');
-    const base = { spawnerRc: join(dir, 's.rc'), adminRc: join(dir, 's.rc') };
+    const template = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    assert.deepEqual([template.allowedRooms, template.allowedUsers, template.maxSessions, template.handMemoryMax], [[], [], 4, '4G']);
+    writeFileSync(join(dir, 'as.json'), '{"homeserver":"https://x","server_name":"x","as_token":"t"}');
+    const base = { appserviceFile: join(dir, 'as.json') };
     writeFileSync(cfgPath, JSON.stringify(base));
     assert.throws(() => loadConfig(), /agentsUser is unset/);
     writeFileSync(cfgPath, JSON.stringify({ ...base, agentsUser: 'cc-agents', devMode: true }));
@@ -82,9 +84,9 @@ test('config: collaborative controls default, optional owner, strict boolean val
   const previous = process.env.CC_SPAWNER_CONFIG;
   process.env.CC_SPAWNER_CONFIG = cfgPath;
   const { loadConfig } = await import('../src/config.js');
-  writeFileSync(join(dir, 's.rc'), '[api]\nemail=a\nkey=b\nsite=https://x\n');
-  const base = { spawnerRc: join(dir, 's.rc'), adminRc: join(dir, 's.rc'), devMode: true,
-    allowedStreams: ['cc-hands'], allowedUsers: [1] };
+  writeFileSync(join(dir, 'as.json'), '{"homeserver":"https://x","server_name":"x","as_token":"t"}');
+  const base = { appserviceFile: join(dir, 'as.json'), devMode: true,
+    allowedRooms: ['!hands:test'], allowedUsers: ['@mk:test'] };
   const load = (patch: Record<string, unknown> = {}) => {
     writeFileSync(cfgPath, JSON.stringify({ ...base, ...patch }));
     return loadConfig();
@@ -92,16 +94,24 @@ test('config: collaborative controls default, optional owner, strict boolean val
   try {
     assert.equal(load().adminUserIds, undefined);
     assert.deepEqual(load({ adminUserIds: [] }).adminUserIds, []);
-    assert.deepEqual(load({ adminUserIds: [1, 2, 9] }).adminUserIds, [1, 2, 9]);
-    for (const adminUserIds of [null, 9, '9', {}, [0], [-1], [1.5], ['9'], [false], [Number.MAX_SAFE_INTEGER + 1]]) {
+    assert.deepEqual(load({ adminUserIds: ['@mk:test', '@glassy:test'] }).adminUserIds, ['@mk:test', '@glassy:test']);
+    for (const adminUserIds of [null, 9, '9', {}, [0], ['mk'], ['@mk'], ['*'], [false], [1]]) {
       assert.throws(() => load({ adminUserIds }), /adminUserIds/);
     }
     assert.equal(load().creatorOnlyControls, false);
-    assert.equal(load().ownerUserId, undefined, 'no implicit user 9');
+    assert.equal(load().ownerUserId, undefined, 'no implicit owner');
     assert.equal(load({ ownerUserId: null }).ownerUserId, null);
-    assert.equal(load({ ownerUserId: 10, creatorOnlyControls: true }).ownerUserId, 10);
+    assert.equal(load({ ownerUserId: '@mk:test', creatorOnlyControls: true }).ownerUserId, '@mk:test');
     assert.equal(load({ creatorOnlyControls: true }).creatorOnlyControls, true);
-    for (const ownerUserId of [0, -1, 1.5, '9', false]) assert.throws(() => load({ ownerUserId }), /ownerUserId/);
+    for (const ownerUserId of [0, -1, 10, '9', 'mk', '@mk', false]) assert.throws(() => load({ ownerUserId }), /ownerUserId/);
+    for (const allowedUsers of [[1], ['mk'], ['*'], 'mk']) assert.throws(() => load({ allowedUsers }), /allowedUsers/);
+    assert.deepEqual(load({ allowedResidents: ['*', '@glassy:test'] }).allowedResidents, ['*', '@glassy:test']);
+    for (const allowedRooms of [['cc-hands'], [7], '*']) assert.throws(() => load({ allowedRooms }), /allowedRooms/);
+    assert.throws(() => load({ handPrefix: 'cc' }), /handPrefix/);
+    assert.throws(() => load({ spawnerLocalpart: 'spawner' }), /spawnerLocalpart/);
+    assert.throws(() => load({ handMemoryMax: 'lots' }), /handMemoryMax/);
+    assert.equal(load({ handMemoryMax: '' }).handMemoryMax, '');
+    assert.throws(() => load({ maxSessions: 0 }), /maxSessions/);
     for (const creatorOnlyControls of [null, 0, 1, 'false', 'true']) assert.throws(() => load({ creatorOnlyControls }), /creatorOnlyControls must be a boolean/);
   } finally {
     if (previous === undefined) delete process.env.CC_SPAWNER_CONFIG;
@@ -114,8 +124,8 @@ test('config: a hand\'s terminal is 50 rows unless said otherwise; sizes are val
   const previous = process.env.CC_SPAWNER_CONFIG;
   process.env.CC_SPAWNER_CONFIG = cfgPath;
   const { loadConfig } = await import('../src/config.js');
-  writeFileSync(join(dir, 's.rc'), '[api]\nemail=a\nkey=b\nsite=https://x\n');
-  const base = { spawnerRc: join(dir, 's.rc'), adminRc: join(dir, 's.rc'), devMode: true, allowedStreams: ['cc-hands'], allowedUsers: [1] };
+  writeFileSync(join(dir, 'as.json'), '{"homeserver":"https://x","server_name":"x","as_token":"t"}');
+  const base = { appserviceFile: join(dir, 'as.json'), devMode: true, allowedRooms: ['!hands:test'], allowedUsers: ['@mk:test'] };
   const load = (patch: Record<string, unknown> = {}) => {
     writeFileSync(cfgPath, JSON.stringify({ ...base, ...patch }));
     return loadConfig();

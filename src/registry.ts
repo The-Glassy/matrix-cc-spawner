@@ -198,6 +198,8 @@ export class Registry {
   nameCollision(result: BotEntry, _reserveNewUser = false): boolean {
     const names = (e: BotEntry): string[] => [
       e.suffix, e.tmuxSession, e.personaName, e.botUserId, e.friendlyName, handLocalpart(e.tmuxSession),
+      // The localpart of a recorded Matrix id, which may predate (or differ from) its tmux name.
+      e.botUserId.startsWith('@') ? e.botUserId.slice(1, e.botUserId.indexOf(':')) : undefined,
       e.personaName.match(/^\[[^\]]+\] (.+)$/)?.[1], ...(e.nameAliases ?? []),
     ].filter((name): name is string => name !== undefined && name !== '').map(handIdentityName);
     const resultingNames = new Set(names(result));

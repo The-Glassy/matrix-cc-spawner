@@ -10,23 +10,23 @@ import { parseCommand } from '../src/commands.js';
 import { HAND_PROCESSES_JS } from '../src/delete-hand.js';
 import { LocalHost } from '../src/host.js';
 import { Registry } from '../src/registry.js';
-import { testConfig, tmp } from './helpers.js';
+import { fakeProvisioner, tester, testConfig, tmp } from './helpers.js';
 
 // Adapted from the reviewer's real-filesystem probes. Legacy fixtures strip
 // attestations to model persisted pre-upgrade records, without old source imports.
 function fixture() {
- const dir=tmp('rv-probe-'), config=testConfig(dir,{ownerUserId:1});
+ const dir=tmp('rv-probe-'), config=testConfig(dir,{ownerUserId:'@tester:test',allowedRooms:['*']});
  mkdirSync(config.handsDir,{recursive:true}); mkdirSync(join(dir,'hands'));
  const registry=new Registry(join(dir,'registry.json')), local=new LocalHost();
  const host=new LocalHost();
  host.exec=async(cmd,args,opts)=>args[1]===HAND_PROCESSES_JS?{stdout:'false'}:local.exec(cmd,args,opts);
  const sessions=new Set<string>();
  const tmux={otherPaneRoots: async () => [], hasSession:async(s: string)=>sessions.has(s),killSession:async(s: string)=>sessions.delete(s)};
- const provisioner={ensure:async(_full: string,short: string)=>({bot:{userId:100,email:short+'@offline'},created:true}),subscribe:async()=>{},rename:async()=>{},deactivate:async()=>{},credsFor:()=>({email:'fake@offline',key:'fake',site:'https://offline'})};
+ const provisioner=fakeProvisioner();
  const launcher={launch:async(r: any)=>{sessions.add(r.tmuxSession); return {};}};
  const watcher={transcriptPath:(id: string)=>join(dir,'transcripts',id)};
- const actions=new SpawnerActions({config,registry,host,tmux,provisioner,launcher,watcher,notifier:{},groupCheck:async()=>false,realm:'offline'} as any);
- const run=async(body: string,topic='t')=>{const r=await actions.run({body,cmd:parseCommand(body),where:{kind:'stream',streamName:'cc-hands',streamId:7,topic},invoker:{kind:'user',userId:1,name:'Tester'}}); console.log(body+' => '+r.content);return r.content;};
+ const actions=new SpawnerActions({config,registry,host,tmux,provisioner,launcher,watcher,notifier:{},realm:'offline'} as any);
+ const run=async(body: string,roomId='!home:test')=>{const r=await actions.run({body,cmd:parseCommand(body),where:{kind:'room',roomId,roomName:roomId.slice(1,roomId.indexOf(':'))},invoker:tester}); console.log(body+' => '+r.content);return r.content;};
  return {dir,config,registry,host,tmux,provisioner,actions,run};
 }
 
@@ -57,15 +57,15 @@ test('upgrade rename revive rehome never attests existing legacy handDir', async
  delete e.handDirReady; f.registry.save();
  writeFileSync(join(e.handDir,'precious'),'not yours');
  await f.run('rename old Explorer');
- assert.match(await f.run('spawn opus-5-5 name=Explorer','rehome'),/Refusing to adopt/);
+ assert.match(await f.run('spawn opus-5-5 name=Explorer','!rehome:test'),/Refusing to adopt/);
  // A legacy hand without a workspace can still revive; existing handDir must
  // remain explicitly unattested through successful revival and rehome too.
  for(const record of f.registry.all()) { delete record.workDir; delete record.workDirReady; }
  f.registry.save();
- assert.match(await f.run('spawn opus-5-5 name=Explorer','rehome'),/Spawned/);
+ assert.match(await f.run('spawn opus-5-5 name=Explorer','!rehome:test'),/Spawned/);
  const revived=f.registry.all().at(-1)!;
  assert.equal(revived.handDirReady,false); assert.equal(revived.handDirIdentity,undefined);
- assert.equal(revived.topic,'rehome');
+ assert.equal(revived.roomId,'!rehome:test');
  await f.run('stop Explorer'); assert.match(await f.run('delete Explorer confirm'),/kept: not created/);
  assert.equal(readFileSync(join(e.handDir,'precious'),'utf8'),'not yours');
 });

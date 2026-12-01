@@ -469,7 +469,7 @@ test('only bold on exactly the words "Bash command" makes a first row a title', 
   assert.equal(permission('\x1b[1m\n Bash command\x1b[0m' + body).requiresTerminal, true);
 });
 
-test('another tool\'s boxed prompt is answered from Zulip only with its opening rule on screen', () => {
+test('another tool\'s boxed prompt is answered from Matrix only with its opening rule on screen', () => {
   const pane = fixture('permission-untimed-create');
   const rows = pane.split('\n');
   const rule = rows.findIndex((row) => /^─{6,}/.test(row));

@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { LocalHost } from '../src/host.js';
-import { ClaudeLauncher, classifyStartup, keysForYes, yesOption } from '../src/launcher.js';
+import { buildCommand, ClaudeLauncher, classifyStartup, keysForYes, renderHeaders, scopeUnit, yesOption, type LaunchRequest } from '../src/launcher.js';
 import { isAbsentError, Tmux } from '../src/tmux.js';
 import { HandPaneError, ownPane } from '../src/transcript-watch.js';
 import { integrationTest, integrationEnabled, fakeClaude, testConfig, tmp } from './helpers.js';
@@ -369,4 +369,35 @@ integrationTest('tmux: absent sessions and absent servers are not errors; kill i
   assert.equal(await t.hasSession('nope'), false);
   assert.deepEqual(await t.listSessions(), []);
   await t.killSession('nope');
+});
+
+const launchReq: LaunchRequest = {
+  personaName: '[cc-opus-5-5/h] scout', workDir: '/w/cc-scout', model: 'claude-opus-5-5', effort: 'high', sessionId: '11111111-2222-3333-4444-555555555555',
+  resume: false, tmuxSession: 'cc-scout', bridgeConfig: '/h/cc-scout/mcpl-bridge.json', seedFile: '/h/cc-scout/seed.md', spawnedBy: 'mk',
+  roomName: 'cc-test', roomId: '!r:test',
+};
+
+test('a hand runs in its own memory-capped user scope, with the bridge loaded for its session only', () => {
+  const cfg = testConfig(tmp(), { handMemoryMax: '4G', bridgePluginDir: '/opt/mcpl-bridge/plugins/mcpl-bridge', bridgePlugin: 'mcpl-bridge@inline', claudeConfigDir: '/home/g/.mxspawner/claude' });
+  const cmd = buildCommand(cfg, launchReq);
+  assert.match(cmd, /exec systemd-run --user --scope --quiet --collect --unit='hand-cc-scout-[a-z0-9]+\.scope' -p 'MemoryMax=4G' -p MemorySwapMax=0 env /);
+  assert.match(cmd, /--plugin-dir '\/opt\/mcpl-bridge\/plugins\/mcpl-bridge' --dangerously-load-development-channels 'plugin:mcpl-bridge@inline'/);
+  // The hands' own Claude Code config, exported before the failed-server cache is cleaned in it.
+  assert.ok(cmd.indexOf("export CLAUDE_CONFIG_DIR='/home/g/.mxspawner/claude'") < cmd.indexOf('mcp-needs-auth-cache.json'));
+  assert.match(cmd, /--session-id '11111111-2222-3333-4444-555555555555'/);
+  const plain = buildCommand(testConfig(tmp()), launchReq);
+  assert.doesNotMatch(plain, /systemd-run|--plugin-dir|CLAUDE_CONFIG_DIR=/);
+  assert.match(scopeUnit('cc-a/b c', 0), /^hand-cc-a_b_c-0\.scope$/);
+});
+
+test('attribution headers know the hand, the spawner\'s caller and the room', () => {
+  assert.deepEqual(renderHeaders({ 'x-hand': '{hand}', 'x-room': '{room} {roomId}', 'x-by': '{spawnedBy}' }, launchReq),
+    ['x-hand: [cc-opus-5-5/h] scout', 'x-room: cc-test !r:test', 'x-by: mk']);
+});
+
+test('first-run onboarding screens are stepped past; the bypass consent and folder trust are not', () => {
+  assert.equal(classifyStartup('Choose the text style that looks best with your terminal\n To change this later, run /theme'), 'onboarding');
+  assert.equal(classifyStartup(' Security notes:\n 1. Claude can make mistakes.\n Press Enter to continue…'), 'onboarding');
+  assert.equal(classifyStartup('WARNING: Claude Code running in Bypass Permissions mode\n ❯ No, exit\n   Yes, I accept'), 'bypass-consent');
+  assert.equal(classifyStartup(' Security guide\n ❯ No, exit\n   Yes, I trust this folder'), 'trust');
 });

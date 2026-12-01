@@ -42,9 +42,11 @@ export function stripReplyHtml(html: string): string {
 /** The ways a message's text can begin with a mention of `me`. */
 function leadingName(me: SpawnerIdentity): RegExp {
   const local = me.userId.slice(1, me.userId.indexOf(':'));
-  const names = [me.userId, me.displayName, `@${local}`, local].filter(Boolean).map(escapeRe);
-  // The name, then the end, or a separator: "CC Spawner: list", "@cc-spawner list".
-  return new RegExp(`^(?:${names.join('|')})(?=$|[\\s:,])[\\s:,]*`, 'i');
+  const ids = [me.userId, `@${local}`, local].map(escapeRe);
+  // An id, then the end or a separator ("@cc-spawner list"); a display name —
+  // which can be the start of another one ("CC Spawner Two") — only as a
+  // pill's text, followed by ':' or ',' ("CC Spawner: list").
+  return new RegExp(`^(?:(?:${ids.join('|')})(?=$|[\\s:,])|${escapeRe(me.displayName)}(?=$|[:,]))[\\s:,]*`, 'i');
 }
 
 /** Does this message start — at its very first character — with a mention of me? */

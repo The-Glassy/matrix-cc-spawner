@@ -2,22 +2,39 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { SpawnerActions, type ActionDeps } from '../src/actions.js';
-import { ControlState, ZulipControl } from '../src/control.js';
+import { MatrixControl } from '../src/control.js';
+import type { IncomingMessage } from '../src/mcpl-client.js';
 import type { Notifier } from '../src/notifier.js';
 import { Reaper, SILENCE_WARN_MS, type LastPostLookup } from '../src/reaper.js';
 import { Registry, type BotEntry } from '../src/registry.js';
 import type { Tmux } from '../src/tmux.js';
-import type { ZulipClient, ZulipEvent } from '../src/zulip.js';
 import { testConfig, tmp } from './helpers.js';
+
+const HAND = '@cc-fuzzer:test';
+const OTHER = '@cc-other:test';
+
+/** A home-room message from the hand, as matrix-mcp delivers it (ms server time). */
+function incoming(timestampMs: number, body: string): IncomingMessage {
+  return {
+    channelId: 'matrix:!home:test', messageId: '$m10', roomId: '!home:test', sender: HAND, senderName: 'fuzzer',
+    body, timestampMs, isPrivate: false, undecryptable: false, tags: [],
+  };
+}
+
+/** The real control intake seam (MatrixControl.onIncoming), no Matrix connection. */
+function control(actions: SpawnerActions, notifier: Notifier, dir: string): MatrixControl {
+  return new MatrixControl({ userId: '@cc-spawner:test', displayName: 'CC Spawner' }, actions, notifier, testConfig(dir),
+    () => 0, () => 'cc-hands', () => undefined);
+}
 
 function setup(lastPost: LastPostLookup = async () => undefined) {
   const dir = tmp();
   const registry = new Registry(join(dir, 'registry.json'));
   const spawnedAt = new Date(Date.now() - SILENCE_WARN_MS - 60_000).toISOString();
   const entry: BotEntry = {
-    suffix: 'fuzzer', personaName: '[cc-opus-5-5] fuzzer', botUserId: 100, botEmail: 'fuzzer-bot@example.org',
-    tmuxSession: 'cc-opus-5-5-fuzzer', streamName: 'cc-hands', streamId: 7, topic: 'home', handDir: dir,
-    model: 'claude-opus-5-5', sessionId: 'sess', spawnedBy: { userId: 1, username: 'Tester' },
+    suffix: 'fuzzer', personaName: '[cc-opus-5-5] fuzzer', botUserId: HAND,
+    tmuxSession: 'cc-opus-5-5-fuzzer', roomName: 'cc-hands', roomId: '!home:test', handDir: dir,
+    model: 'claude-opus-5-5', sessionId: 'sess', spawnedBy: { userId: '@tester:test', username: 'Tester' },
     spawnedAt, lastActivity: spawnedAt, status: 'alive', seedFile: join(dir, 'seed.md'),
   };
   registry.add(entry);
@@ -35,15 +52,10 @@ function setup(lastPost: LastPostLookup = async () => undefined) {
 }
 
 /** Exercise the real control intake seam without polling or network access. */
-async function messageEvent(s: ReturnType<typeof setup>, timestamp: number): Promise<void> {
-  const control = new ZulipControl({} as ZulipClient, s.actions, s.notifier, testConfig(s.dir), new ControlState(join(s.dir, 'cursor.json')));
-  const intake = control as unknown as { me: { user_id: number; full_name: string }; onEvent(e: ZulipEvent): void; intake: Promise<void> };
-  intake.me = { user_id: 42, full_name: 'CC Spawner' };
-  intake.onEvent({ id: 1, type: 'message', message: {
-    id: 10, type: 'stream', sender_id: 100, sender_email: s.entry.botEmail, sender_full_name: 'fuzzer',
-    content: 'skewed clock', subject: 'home', stream_id: 7, display_recipient: 'cc-hands', timestamp,
-  } });
-  await intake.intake;
+async function messageEvent(s: ReturnType<typeof setup>, timestampMs: number): Promise<void> {
+  const c = control(s.actions, s.notifier, s.dir);
+  c.onIncoming([incoming(timestampMs, 'skewed clock')]);
+  await c.drain();
 }
 
 test('silence: future message event cannot prove startup during provisioning', async (t) => {
@@ -53,7 +65,7 @@ test('silence: future message event cannot prove startup during provisioning', a
   const s = setup(async () => { lookups++; return undefined; });
   s.registry.update(s.entry, { status: 'provisioning' });
   const previous = s.entry.lastActivity;
-  await messageEvent(s, (receivedAt + 48 * 3600_000) / 1000);
+  await messageEvent(s, receivedAt + 48 * 3600_000);
   assert.equal(s.entry.firstPostAt, undefined, 'future traffic is not proof of a new launch');
   assert.equal(s.entry.lastActivity, previous);
   s.registry.update(s.entry, { status: 'alive' });
@@ -67,7 +79,7 @@ test('reaping: future message event cannot bypass authoritative history after 25
   t.mock.method(Date, 'now', () => now);
   let lookups = 0;
   const s = setup(async () => { lookups++; return undefined; });
-  await messageEvent(s, (now + 48 * 3600_000) / 1000);
+  await messageEvent(s, now + 48 * 3600_000);
   now += 25 * 3600_000;
   await s.reaper.sweep();
   assert.equal(s.entry.status, 'reaped');
@@ -107,7 +119,7 @@ for (const source of ['event', 'history'] as const) {
       const posted = now + skew;
       const s = setup(async () => source === 'history' ? posted : undefined);
       const previous = s.entry.lastActivity;
-      if (source === 'event') s.actions.noteActivity(100, 'message', posted / 1000);
+      if (source === 'event') s.actions.noteActivity(HAND, 'message', posted);
       await s.reaper.sweep();
       assert.equal(s.entry.firstPostAt, skew === 60_000 ? new Date(posted).toISOString() : undefined);
       assert.equal(s.entry.silenceWarned, skew === 60_000 ? undefined : true);
@@ -130,7 +142,7 @@ test('silence: malformed history timestamps never prove startup or block reaping
   }
 });
 
-for (const failure of ['owner bot list failed', '429 Too Many Requests', 'bot-key query failed', 'network unavailable']) {
+for (const failure of ['joined_rooms failed', '429 Too Many Requests', 'messages query failed', 'network unavailable']) {
   test(`silence: ${failure} defers warning and retries next sweep`, async (t) => {
     let calls = 0;
     const s = setup(async () => {
@@ -178,15 +190,10 @@ test('silence: provisioning message through control intake survives alive transi
   registry.add(s.entry);
   registry.update(s.entry, { status: 'provisioning' });
   const actions = new SpawnerActions({ registry } as ActionDeps);
-  const control = new ZulipControl({} as ZulipClient, actions, s.notifier, testConfig(s.dir), new ControlState(join(s.dir, 'cursor.json')));
-  // Inject an actual event at the queue/intake seam (no polling/network).
-  const intake = control as unknown as { me: { user_id: number; full_name: string }; onEvent(e: ZulipEvent): void; intake: Promise<void> };
-  intake.me = { user_id: 42, full_name: 'CC Spawner' };
-  intake.onEvent({ id: 1, type: 'message', message: {
-    id: 10, type: 'stream', sender_id: 100, sender_email: s.entry.botEmail, sender_full_name: 'renamed fuzzer',
-    content: 'hello', subject: 'home', stream_id: 7, display_recipient: 'cc-hands', timestamp: Math.floor(Date.now() / 1000),
-  } });
-  await intake.intake;
+  // Inject an actual delivery at the intake seam (no Matrix connection).
+  const c = control(actions, s.notifier, s.dir);
+  c.onIncoming([{ ...incoming(Date.now(), 'hello'), senderName: 'renamed fuzzer' }]);
+  await c.drain();
   // Activity intake is synchronous, even while spawn owns the action queue.
   registry.update(s.entry, { status: 'alive', lastActivity: new Date().toISOString() });
   const reloaded = new Registry(join(s.dir, 'revived.json'));
@@ -207,19 +214,14 @@ test('silence: delayed old-launch message during provisioning revival still warn
   registry.add(s.entry);
   registry.update(s.entry, { status: 'provisioning' });
   const previous = s.entry.lastActivity;
-  const timestamp = Math.floor(Date.parse(s.entry.spawnedAt) / 1000) - 60;
+  const timestamp = Math.floor(Date.parse(s.entry.spawnedAt) / 1000) * 1000 - 60_000;
   const actions = new SpawnerActions({ registry } as ActionDeps);
-  const control = new ZulipControl({} as ZulipClient, actions, s.notifier, testConfig(s.dir), new ControlState(join(s.dir, 'cursor.json')));
-  const intake = control as unknown as { me: { user_id: number; full_name: string }; onEvent(e: ZulipEvent): void; intake: Promise<void> };
-  intake.me = { user_id: 42, full_name: 'CC Spawner' };
-  intake.onEvent({ id: 1, type: 'message', message: {
-    id: 10, type: 'stream', sender_id: 100, sender_email: s.entry.botEmail, sender_full_name: 'fuzzer',
-    content: 'previous launch', subject: 'home', stream_id: 7, display_recipient: 'cc-hands', timestamp,
-  } });
-  await intake.intake;
+  const c = control(actions, s.notifier, s.dir);
+  c.onIncoming([incoming(timestamp, 'previous launch')]);
+  await c.drain();
   registry.update(s.entry, { status: 'alive' });
   let lookups = 0;
-  const reaper = new Reaper(registry, { hasSession: async () => true } as unknown as Tmux, s.notifier, { inactivityMs: 24 * 3600_000 }, async () => { lookups++; return timestamp * 1000; });
+  const reaper = new Reaper(registry, { hasSession: async () => true } as unknown as Tmux, s.notifier, { inactivityMs: 24 * 3600_000 }, async () => { lookups++; return timestamp; });
   await reaper.sweep();
   await reaper.sweep();
   assert.equal(s.posts.length, 1, 'an old launch must not suppress the new launch warning');
@@ -235,7 +237,7 @@ test('silence: provisioning reactions cannot credit an unproven revival', () => 
   const s = setup();
   s.registry.update(s.entry, { status: 'provisioning' });
   const previous = s.entry.lastActivity;
-  s.actions.noteActivity(100, 'reaction');
+  s.actions.noteActivity(HAND, 'reaction');
   assert.equal(s.entry.lastActivity, previous);
   assert.equal(s.entry.firstPostAt, undefined);
 });
@@ -244,21 +246,21 @@ test('silence: alive reactions use receipt time but never prove a first post or 
   const s = setup();
   const now = Date.parse(s.entry.spawnedAt) + 60_000;
   t.mock.method(Date, 'now', () => now);
-  s.actions.noteActivity(100, 'reaction');
+  s.actions.noteActivity(HAND, 'reaction');
   assert.equal(s.entry.lastActivity, new Date(now).toISOString());
   assert.equal(s.entry.firstPostAt, undefined);
   s.registry.update(s.entry, { lastActivity: new Date(now + 1000).toISOString() });
-  s.actions.noteActivity(100, 'reaction');
+  s.actions.noteActivity(HAND, 'reaction');
   assert.equal(s.entry.lastActivity, new Date(now + 1000).toISOString());
 });
 
 test('silence: same-second provisioning post counts without moving activity backwards', () => {
   const s = setup();
-  const timestamp = Math.floor(Date.parse(s.entry.spawnedAt) / 1000);
-  const spawnedAt = new Date(timestamp * 1000 + 999).toISOString();
+  const timestamp = Math.floor(Date.parse(s.entry.spawnedAt) / 1000) * 1000;
+  const spawnedAt = new Date(timestamp + 999).toISOString();
   s.registry.update(s.entry, { status: 'provisioning', spawnedAt, lastActivity: spawnedAt });
-  s.actions.noteActivity(100, 'message', timestamp);
-  assert.equal(s.entry.firstPostAt, new Date(timestamp * 1000).toISOString());
+  s.actions.noteActivity(HAND, 'message', timestamp);
+  assert.equal(s.entry.firstPostAt, new Date(timestamp).toISOString());
   assert.equal(s.entry.lastActivity, spawnedAt);
 });
 
@@ -275,28 +277,28 @@ test('silence: fallback also accepts a same-second startup post', async () => {
 test('silence: alive pre-launch messages do not renew activity or prove startup', () => {
   const s = setup();
   const previous = s.entry.lastActivity;
-  s.actions.noteActivity(100, 'message', Math.floor(Date.parse(s.entry.spawnedAt) / 1000) - 1);
+  s.actions.noteActivity(HAND, 'message', Math.floor(Date.parse(s.entry.spawnedAt) / 1000) * 1000 - 1000);
   assert.equal(s.entry.lastActivity, previous);
   assert.equal(s.entry.firstPostAt, undefined);
 });
 
 test('silence: out-of-order current-launch messages use event time and retain the activity watermark', () => {
   const s = setup();
-  const timestamp = Math.floor(Date.parse(s.entry.spawnedAt) / 1000) + 60;
-  s.actions.noteActivity(100, 'message', timestamp);
-  const postedAt = new Date(timestamp * 1000).toISOString();
+  const timestamp = Date.parse(s.entry.spawnedAt) + 60_000;
+  s.actions.noteActivity(HAND, 'message', timestamp);
+  const postedAt = new Date(timestamp).toISOString();
   assert.equal(s.entry.firstPostAt, postedAt);
   assert.equal(s.entry.lastActivity, postedAt, 'delayed delivery must not credit receipt time');
-  s.actions.noteActivity(100, 'message', timestamp - 30);
+  s.actions.noteActivity(HAND, 'message', timestamp - 30_000);
   assert.equal(s.entry.firstPostAt, postedAt);
   assert.equal(s.entry.lastActivity, postedAt);
 });
 
 test('reaping: a delayed current-launch message cannot make an idle hand look active now', async () => {
   const s = setup();
-  const timestamp = Math.floor((Date.now() - 25 * 3600_000) / 1000);
-  s.registry.update(s.entry, { spawnedAt: new Date((timestamp - 60) * 1000).toISOString(), lastActivity: new Date((timestamp - 60) * 1000).toISOString() });
-  s.actions.noteActivity(100, 'message', timestamp);
+  const timestamp = Date.now() - 25 * 3600_000;
+  s.registry.update(s.entry, { spawnedAt: new Date(timestamp - 60_000).toISOString(), lastActivity: new Date(timestamp - 60_000).toISOString() });
+  s.actions.noteActivity(HAND, 'message', timestamp);
   await s.reaper.sweep();
   assert.equal(s.entry.status, 'reaped');
   assert.equal(s.kills(), 1);
@@ -306,7 +308,7 @@ test('silence: malformed message timestamps do not credit receipt time', () => {
   const s = setup();
   const previous = s.entry.lastActivity;
   for (const timestamp of [NaN, Infinity, -Infinity, Number.MAX_VALUE, undefined]) {
-    s.actions.noteActivity(100, 'message', timestamp as number);
+    s.actions.noteActivity(HAND, 'message', timestamp as number);
   }
   assert.equal(s.entry.lastActivity, previous);
   assert.equal(s.entry.firstPostAt, undefined);
@@ -314,19 +316,19 @@ test('silence: malformed message timestamps do not credit receipt time', () => {
 
 test('silence: stopped history and unknown senders do not mark a current hand as posted', () => {
   const s = setup();
-  s.actions.noteActivity(999, 'message', Math.floor(Date.now() / 1000));
+  s.actions.noteActivity(OTHER, 'message', Date.now());
   assert.equal(s.entry.firstPostAt, undefined);
   s.registry.update(s.entry, { status: 'reaped' });
-  s.actions.noteActivity(100, 'message', Math.floor(Date.now() / 1000));
+  s.actions.noteActivity(HAND, 'message', Date.now());
   assert.equal(s.entry.firstPostAt, undefined);
 });
 
 test('silence: traffic under a different identity cannot prove this bot posted', async () => {
   const s = setup(); // Registered bot's history is empty.
-  s.actions.noteActivity(999, 'message', Math.floor(Date.now() / 1000)); // A bridge posting as another account.
+  s.actions.noteActivity(OTHER, 'message', Date.now()); // A bridge posting as another account.
   await s.reaper.sweep();
   assert.equal(s.entry.firstPostAt, undefined);
-  assert.equal(s.posts.length, 1, 'attribution uses bot id/key, not persona display name');
+  assert.equal(s.posts.length, 1, 'attribution uses the Matrix user id, not the persona display name');
 });
 
 test('silence: missed queue traffic is recovered from the newest post, including timezone conversion', async () => {
@@ -347,7 +349,7 @@ test('silence: an older post from a revived identity is not proof of this launch
 
 test('silence: a message observed while fallback is in flight prevents a warning', async () => {
   const s = setup(async () => {
-    s.actions.noteActivity(100, 'message', Math.floor(Date.now() / 1000));
+    s.actions.noteActivity(HAND, 'message', Date.now());
     return undefined; // Snapshot predates the event just received.
   });
   await s.reaper.sweep();

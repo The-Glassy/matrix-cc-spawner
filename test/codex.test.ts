@@ -7,7 +7,7 @@ import { CodexWake, addressed } from '../src/codex-wake.js';
 import { handName } from '../src/names.js';
 import { LocalHost } from '../src/host.js';
 import { Registry, type BotEntry } from '../src/registry.js';
-import type { ZulipMessage } from '../src/zulip.js';
+import type { IncomingMessage } from '../src/mcpl-client.js';
 import type { Tmux } from '../src/tmux.js';
 import type { LaunchRequest } from '../src/launcher.js';
 import { testConfig, tmp } from './helpers.js';
@@ -15,7 +15,7 @@ import { testConfig, tmp } from './helpers.js';
 const cfg = testConfig(tmp());
 const req: LaunchRequest = { personaName: '[cx-gpt-5] test', model: 'gpt-5', sessionId: '', resume: false,
   tmuxSession: 'cx-gpt-5-test', bridgeConfig: '/tmp/hand/mcpl-bridge.json', seedFile: '/tmp/seed', spawnedBy: 'Tester',
-  streamName: 'test', topic: 'topic', workDir: '/tmp/work' };
+  roomName: 'test', roomId: '!home:test', workDir: '/tmp/work' };
 const id = '12345678-1234-1234-1234-123456789abc';
 
 test('engine and name inference keep Claude default', () => {
@@ -24,22 +24,25 @@ test('engine and name inference keep Claude default', () => {
   assert.equal(handName('gpt-5', 'Scout').personaName, '[cx-gpt-5/d] Scout');
   assert.equal(handName('opus-5-5', 'Scout').personaName, '[cc-opus-5-5/d] Scout');
 });
-test('Codex argv: MCP env matches Claude transport; dash literals are values', () => {
+test('Codex argv: MCP env matches the Claude hand\'s matrix-mcp; dash literals are values', () => {
   const args = codexArgs(cfg, { ...req, model: '-model', effort: 'high' });
   assert.ok(args.includes('--model=-model'));
   assert.ok(args.includes('model_reasoning_effort="high"'));
-  assert.ok(args.includes('mcp_servers.zulip.command=' + JSON.stringify(cfg.nodeBin)));
-  assert.match(args.join(' '), /ZULIP_RC_PATH="\/tmp\/hand\/zuliprc"/);
-  assert.deepEqual(args.join(' ').match(/ZULIP_UPLOAD_ROOTS="([^"]+)"/g), [`ZULIP_UPLOAD_ROOTS="work=${req.workDir}"`]);
-  assert.match(args.join(' '), /MCPL_ENABLED="false"/);
+  assert.ok(args.includes('mcp_servers.matrix.command=' + JSON.stringify(cfg.matrixMcpBin)));
+  assert.ok(args.includes('mcp_servers.matrix.args=["serve"]'));
+  const joined = args.join(' ');
+  assert.match(joined, /MATRIX_MCP_CONFIG="\/tmp\/hand\/matrix.json"/);
+  assert.match(joined, /MATRIX_MCP_DATA_DIR="\/tmp\/hand\/matrix-store"/);
+  assert.match(joined, /MATRIX_MCP_TOOLS="matrix_whoami,/);
+  assert.doesNotMatch(joined, /MATRIX_MCPL_RAW_CONTENT|token/i);
   assert.deepEqual(queueArgs('-thread', '-text $(touch nope)'), ['--thread=-thread', '--message=-text $(touch nope)']);
   assert.equal(args.at(-1), '--');
 });
-test('Codex omits upload roots when the recorded workspace is unknown, including resume', () => {
-  for (const resume of [false, true]) {
-    const args = codexArgs(cfg, { ...req, workDir: undefined, resume, sessionId: id });
-    assert.ok(!args.some(arg => arg.includes('ZULIP_UPLOAD_ROOTS')));
-  }
+test('Codex hands run in a memory-capped scope when configured, like Claude hands', async () => {
+  const { codexCommand } = await import('../src/codex.js');
+  assert.doesNotMatch(codexCommand(cfg, req), /systemd-run/);
+  const capped = codexCommand({ ...cfg, handMemoryMax: '4G' }, req);
+  assert.match(capped, /exec systemd-run --user --scope --quiet --collect --unit='hand-cx-gpt-5-test-[a-z0-9]+\.scope' -p 'MemoryMax=4G' -p MemorySwapMax=0 env HOME=/);
 });
 test('resume with id vs fresh without id', () => {
   assert.equal(codexArgs(cfg, { ...req, resume: true, sessionId: id })[0], 'resume');
@@ -76,7 +79,7 @@ test('launch production path discovers and returns session; resume retains id; l
   const tmux = {
     async newSession(_s: string, cwd: string, command: string) {
       assert.equal(cwd, req.workDir);
-      assert.match(command, /mcp_servers.zulip/);
+      assert.match(command, /mcp_servers.matrix/);
       assert.ok(command.includes('model_reasoning_effort="ultra"'));
       writeFileSync(join(root, 'rollout-test.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id, cwd, timestamp: new Date().toISOString() } }));
     },
@@ -101,27 +104,29 @@ test('queue production runner uses hand env and literal argv, no shell text eval
     args: ['queue', '--thread=-id', '--message=-text $(false)'], home: cfg.agentsHome, custom: 'works',
   });
 });
-test('wake checks hand flags/home, serializes, attributes and emits only fixed failures', async () => {
+test('wake checks home and mentions, serializes, attributes and emits only fixed failures', async () => {
   const registry = new Registry(join(tmp(), 'registry.json'));
-  const e = { engine: 'codex', status: 'alive', streamId: 7, streamName: 'test', topic: 'topic', botUserId: 42, sessionId: id } as BotEntry;
+  const e = { engine: 'codex', status: 'alive', roomId: '!home:test', roomName: 'test', botUserId: '@cc-cx-test:test', sessionId: id } as BotEntry;
   registry.add(e);
-  const m = { id: 1, type: 'stream', stream_id: 7, subject: 'topic', sender_id: 1, sender_full_name: 'Tester', content: '-hello', flags: ['mentioned'] } as ZulipMessage;
+  const m: IncomingMessage = { channelId: 'matrix:!home:test', messageId: '$1', roomId: '!home:test', sender: '@tester:test', senderName: 'Tester',
+    body: '-hello', mentionedUserIds: ['@cc-cx-test:test'], timestampMs: 1, isPrivate: false, undecryptable: false, tags: [] };
   assert.ok(addressed(e, m));
-  assert.equal(addressed(e, { ...m, flags: [] }), false);
-  assert.equal(addressed(e, { ...m, subject: 'elsewhere' }), false);
-  assert.equal(addressed(e, { ...m, sender_id: 42 }), false);
+  assert.equal(addressed(e, { ...m, mentionedUserIds: [] }), false);
+  assert.equal(addressed(e, { ...m, roomId: '!elsewhere:test' }), false);
+  assert.equal(addressed(e, { ...m, sender: '@cc-cx-test:test' }), false);
   const posts: string[] = [], texts: string[] = [];
   let inFlight = 0;
   const wake = new CodexWake(registry, { async postHome(_e, text) { posts.push(text); return 1; }, async reply() {}, async dm() {} },
-    async (_e, n) => ({ ...m, id: n }), async (_e, text) => {
+    () => 'Codex test', async (_e, text) => {
       assert.equal(inFlight++, 0); texts.push(text); await Promise.resolve(); inFlight--;
       if (texts.length === 2) throw new Error('/secret/path raw command');
     }, async () => {});
-  wake.onMessage({ ...m, flags: [] }); // spawner flags irrelevant
-  wake.onMessage({ ...m, id: 2 });
+  wake.onMessage({ ...m, mentionedUserIds: [] }); // not addressed
+  wake.onMessage({ ...m, messageId: '$2', timestampMs: 2 });
+  wake.onMessage({ ...m, messageId: '$3', timestampMs: 3 });
   await wake.drain();
   assert.equal(texts.length, 2);
-  assert.match(texts[0], /From Tester in #test > topic:\n-hello/);
+  assert.match(texts[0], /^From Tester \(@tester:test\) in "test" \(!home:test\), message \$2:\n-hello$/);
   assert.deepEqual(posts, [QUEUE_FAILURE]);
 });
 

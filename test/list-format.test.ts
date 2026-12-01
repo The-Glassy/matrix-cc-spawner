@@ -10,35 +10,39 @@ test('relative activity: boundaries, missing/invalid dates and clock skew', () =
   for (const value of [undefined, '', 'invalid']) assert.equal(relativeActivity(value, now), 'activity unknown');
 });
 
-test('homes: native Zulip links, missing fields and escaped explicit narrows', () => {
-  assert.equal(listHome({ streamId: 7, streamName: 'hands', topic: 'home topic' }), '#**hands>home topic**');
-  assert.equal(listHome({ streamId: 7, streamName: 'hands', topic: '' }), '#**hands**');
-  assert.equal(listHome({ streamId: 0, streamName: '', topic: '' }), 'home unknown');
-  const topic = 'a > **b** [x](y) / café. [[msg:123]]';
-  const output = listHome({ streamId: 7, streamName: 'hands', topic });
-  const fragment = output.match(/\]\(#narrow\/stream\/7\/topic\/(.*)\)$/)![1];
-  assert.equal(decodeURIComponent(fragment.replace(/\./g, '%')), topic);
+const ROOM = '!AbC-d_e:smartie.team';
+const link = (roomId: string) => `https://matrix.to/#/${encodeURIComponent(roomId)}`;
+
+test('homes: matrix.to room links, missing fields and escaped labels', () => {
+  assert.equal(listHome({ roomId: ROOM, roomName: 'hands' }), `[hands](${link(ROOM)})`);
+  assert.equal(listHome({ roomId: '', roomName: '' }), 'home unknown');
+  assert.equal(listHome({ roomId: '', roomName: 'hands' }), 'home unknown');
+  // An unnamed room is shown by its id, as text that cannot become a pill or link.
+  assert.equal(listHome({ roomId: ROOM, roomName: '' }), `[&#33;AbC-d&#95;e&#58;smartie.team](${link(ROOM)})`);
+  const name = 'a > **b** [x](y) / café. [[msg:123]]';
+  const output = listHome({ roomId: ROOM, roomName: name });
+  const [, label, url] = output.match(/^\[(.*)\]\((.*)\)$/)!;
+  assert.equal(url, link(ROOM));
+  assert.equal(decodeURIComponent(url.slice('https://matrix.to/#/'.length)), ROOM);
+  assert.ok(!label.includes('[') && !label.includes(']') && !label.includes('('));
   assert.ok(!output.includes('[[msg:'));
   assert.ok(!listText('[[msg:123]]\n* injected').includes('[[msg:'));
   assert.ok(!listText('a\nb').includes('\n'));
-  assert.equal(listHome({ streamId: 7, streamName: '', topic: 'a' }), '[&#35;unknown stream &#62; a](#narrow/stream/7/topic/a)');
 });
 
-for (const topic of ['pipes | divide', 'under_score', '`code`', 'line\nbreak', 'back\\slash', '[link](https://example.test)']) {
-  test(`table home escapes delimiters: ${JSON.stringify(topic)}`, () => {
-    const output = listHome({ streamId: 7, streamName: 'hands', topic });
-    assert.match(output, /#narrow\/stream\/7\/topic\//);
+for (const name of ['pipes | divide', 'under_score', '`code`', 'line\nbreak', 'back\\slash', '[link](https://example.test)']) {
+  test(`table home escapes delimiters: ${JSON.stringify(name)}`, () => {
+    const output = listHome({ roomId: ROOM, roomName: name });
+    assert.ok(output.endsWith(`](${link(ROOM)})`));
     assert.equal(output.split('|').length, 1);
-    assert.ok(!output.includes('\\'), 'Zulip shows backslash escapes literally');
+    assert.ok(!output.includes('\\'), 'no backslash escapes: numeric references only');
     assert.ok(!output.includes('\n'));
-    const fragment = output.match(/\]\(#narrow\/stream\/7\/topic\/(.*)\)$/)![1];
-    assert.equal(decodeURIComponent(fragment.replace(/\./g, '%')), topic);
   });
 }
 
-// Zulip has no backslash-escape pattern; what it does decode is numeric references.
+// Numeric character references, not backslash escapes: they decode to the character in the rendered HTML.
 const decode = (s: string) => s.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
-// Everything Zulip's inline/table syntax keys on, outside of the `&#NN;` form itself.
+// Everything Markdown's inline/table syntax (and a Matrix id or link) keys on, outside of the `&#NN;` form itself.
 const MARKUP = /[\\`*_{}[\]()<>!|~$:@]|&(?!#\d+;)|#(?<!&#)/;
 
 const hostile = [
@@ -59,21 +63,21 @@ test('table cells built from hostile text keep their column count without escape
   assert.ok(!row.includes('\\'));
 });
 
-for (const topic of ['cost $$x$$', 'ping @**all**', 'reply@123', 'a &amp; b', 'tab\there', 'nel\u0085x', 'ls\u2028x']) {
-  test(`home falls back to an explicit narrow for Zulip-significant topic ${JSON.stringify(topic)}`, () => {
-    const output = listHome({ streamId: 7, streamName: 'hands', topic });
-    const [, label, fragment] = output.match(/^\[(.*)\]\(#narrow\/stream\/7\/topic\/(.*)\)$/)!;
+for (const name of ['cost $$x$$', 'ping @room @mk:smartie.team', 'reply@123', 'a &amp; b', 'tab\there', 'nel\u0085x', 'ls x']) {
+  test(`home label neutralizes Markdown/Matrix-significant room name ${JSON.stringify(name)}`, () => {
+    const output = listHome({ roomId: ROOM, roomName: name });
+    const [, label, url] = output.match(/^\[(.*)\]\((.*)\)$/)!;
     assert.doesNotMatch(label, MARKUP);
-    assert.equal(decode(label), `#hands > ${topic.replace(/[\s\u0085]+/g, ' ')}`);
-    assert.equal(decodeURIComponent(fragment.replace(/\./g, '%')), topic);
+    assert.equal(decode(label), name.replace(/[\s\u0085]+/g, ' '));
+    assert.equal(url, link(ROOM));
   });
 }
 
-test('homes stay native when only harmless punctuation is present', () => {
-  for (const topic of ['v2 ~ notes', 'a: b', 'deploy #3', 'x.y-z (draft)']) {
-    assert.equal(listHome({ streamId: 7, streamName: 'hands', topic }), `#**hands>${topic}**`);
+test('homes link by room id, whatever the name', () => {
+  for (const name of ['v2 ~ notes', 'a: b', 'deploy #3', 'x.y-z (draft)']) {
+    assert.equal(listHome({ roomId: ROOM, roomName: name }), `[${listText(name)}](${link(ROOM)})`);
   }
-  assert.equal(listHome({ streamId: 0, streamName: 'odd $$s$$', topic: '' }), '&#35;odd &#36;&#36;s&#36;&#36;');
+  assert.equal(listHome({ roomId: '!x:test', roomName: 'odd $$s$$' }), `[odd &#36;&#36;s&#36;&#36;](${link('!x:test')})`);
 });
 
 test('activity: relative first, absolute UTC after the first hour', () => {
