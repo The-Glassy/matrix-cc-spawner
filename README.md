@@ -145,6 +145,7 @@ See [deploy/config.example.json](deploy/config.example.json). The appservice fil
 | `claudeConfigDir`, `agentsEnvFile`, `handMemoryMax`, `maxSessions`, `memoryHeadroom` | see above |
 | `botChainLimit`, `ignoreAgentChatter` | bot-to-bot cap (default 30; 0 = none) and the upstream loop guard (default off) |
 | `shareHistory` | share earlier room keys with a new agent (default true) |
+| `codexEnabled` | Codex bots on this host (default true); `false` refuses `gpt-*`, `engine=codex` and Codex forks with a clear message |
 | `agentNoun`, `agentNounPlural` | the word people see (default bot/bots) |
 | `forkRoots` | where `from=` may find sessions |
 | `livenessIgnoreOlderProcesses` | `list stopped`/`delete` check that nothing of the hand still runs and refuse when any process of the agents user is unreadable (upstream). On a host where hands share their uid with the user's own non-dumpable daemons (systemd --user, ssh-agent, gpg-agent) that is always; with `true`, an unreadable process that started before the hand's first launch — it cannot descend from the hand — no longer blocks. Default `false` |

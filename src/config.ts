@@ -100,6 +100,9 @@ export interface SpawnerConfig {
   /** Claude Code CLI, absolute path as the agents user sees it. */
   claudeBin: string;
   codexBin?: string;
+  /** Codex hands on this host (default true). false: `spawn gpt-*` / `engine=codex` / Codex forks are
+   *  refused with a clear message — e.g. while the host has no Codex credentials of its own. */
+  codexEnabled?: boolean;
   /** node binary for the spawner's helper scripts run as the agents user. */
   nodeBin: string;
   /** matrix-mcp executable (`matrix-mcp serve`): the spawner's own Matrix

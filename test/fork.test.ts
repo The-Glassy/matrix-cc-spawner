@@ -128,3 +128,15 @@ test('from= refuses the wrong engine, an unknown session and an existing hand', 
   assert.match((await f.run(`spawn opus-5-5 name=taken from=${CLAUDE_ID}`)).content, /is an existing hand; from= starts a new one/);
   assert.equal(f.launches.length, 1);
 });
+
+test('codexEnabled: false refuses Codex spawns and Codex forks clearly, Claude still spawns', async () => {
+  const f = fixture();
+  f.config.codexEnabled = false;
+  for (const body of ['spawn gpt-6.2-sol name=cx1', 'spawn some-model engine=codex name=cx2', `spawn gpt-6.2-sol name=cx3 from=${CODEX_ID}`]) {
+    assert.match((await f.run(body)).content, /Codex bots are not enabled here yet .* use a Claude model.*Nothing was started/, body);
+  }
+  assert.equal(f.launches.length, 0);
+  assert.match((await f.run('models')).content, /Codex \(`gpt-\*`\) is not enabled on this host/);
+  await f.run('spawn opus-5-5 name=c1');
+  assert.equal(f.launches.length, 1);
+});

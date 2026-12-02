@@ -153,7 +153,7 @@ export class SpawnerActions {
       case 'rename':
         return { content: await this.rename(inv, cmd.target, cmd.friendly) };
       case 'models':
-        return { content: modelsListing() };
+        return { content: modelsListing() + (this.d.config.codexEnabled === false ? '\n\nCodex (`gpt-*`) is not enabled on this host.' : '') };
       case 'list':
         return { content: cmd.stopped ? await this.listStopped(cmd.bySize, cmd.creator === 'mine' ? inv.invoker.userId : cmd.creator) : this.list() };
       case 'delete':
@@ -238,6 +238,9 @@ export class SpawnerActions {
       return 'Spawn from the room that should be the hand\'s home — not from a direct chat.';
     }
     const { config: cfg, registry, tmux } = this.d;
+    if (cfg.codexEnabled === false && (cmd.engine ?? inferEngine(cmd.model)) === 'codex') {
+      return `Codex ${termsOf(cfg).many} are not enabled here yet (no Codex login of their own on this host) — use a Claude model, e.g. \`spawn opus-5-5 name=…\`. Nothing was started.`;
+    }
     const active = registry.occupied().length;
     if (active >= cfg.maxSessions) return `At capacity (${active}/${cfg.maxSessions} hands). \`stop\` one first.`;
 
