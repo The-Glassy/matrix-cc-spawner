@@ -24,6 +24,7 @@ test('the bridge runs the hand\'s own matrix-mcp, with its own config, store and
   assert.equal(env.MATRIX_MCPL_STATE_DIR, join(cfg.handsDir, 'cc-scout', 'matrix-state'));
   assert.equal(env.MATRIX_MCPL_ATTACHMENT_DIR, join(cfg.handsDir, 'cc-scout', 'attachments'));
   assert.equal(env.HOME, cfg.agentsHome);
+  assert.equal(env.MATRIX_MCPL_BOT_CHAIN_LIMIT, '30', 'bots stop waking each other after 30 bot messages in a row');
   // No secret in the bridge config: the token is in matrix.json only.
   assert.ok(!JSON.stringify(bridge).includes('token'));
   assert.deepEqual(server.openChannels, [roomChannelId(ROOM)]);

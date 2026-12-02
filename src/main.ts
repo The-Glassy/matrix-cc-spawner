@@ -24,7 +24,6 @@ import { MatrixNotifier, type MatrixSender } from './notifier.js';
 import { Provisioner } from './provision.js';
 import { Reaper } from './reaper.js';
 import { Registry } from './registry.js';
-import { defaultSeedsDir, SeedStore } from './seeds.js';
 import { termsOf } from './terms.js';
 import { Tmux } from './tmux.js';
 import { TranscriptWatcher } from './transcript-watch.js';
@@ -170,14 +169,6 @@ async function main(): Promise<void> {
     shareHistory: async (roomId, userId, deviceId) => {
       const r = await link.callTool('matrix_share_room_history', { room_id: roomId, user_id: userId, device_ids: [deviceId] });
       return { shared: r.shared === true, sessions: typeof r.sessions === 'number' ? r.sessions : undefined, reason: typeof r.reason === 'string' ? r.reason : undefined };
-    },
-    seeds: new SeedStore(defaultSeedsDir(), config.seedsDir),
-    resolveRoom: async (ref) => {
-      const roomId = ref.startsWith('#')
-        ? (await api.call<{ room_id: string }>('GET', `/_matrix/client/v3/directory/room/${encodeURIComponent(ref)}`, { as: me.user_id })).room_id
-        : ref;
-      const label = link.roomLabel(roomId);
-      return label === undefined ? undefined : { roomId, roomName: label };
     },
     codexBoundary: async (e) => {
       // The newest message in the home room, by server time: the hand's own catch-up ends there.

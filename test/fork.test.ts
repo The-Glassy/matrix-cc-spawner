@@ -38,7 +38,7 @@ test('from= takes a session id or an absolute .jsonl path', () => {
   for (const bad of ['from=abc', 'from=relative/a.jsonl', 'from=/etc/passwd', 'from=/a/b.jsonl;rm']) {
     assert.equal(parseCommand(`spawn opus-5-5 name=f ${bad}`).kind, 'help', bad);
   }
-  assert.equal((parseCommand(`spawn name=f seed=research from=${CLAUDE_ID}`) as { from?: string }).from, CLAUDE_ID);
+  assert.equal(parseCommand(`spawn opus-5-5 name=f seed=research from=${CLAUDE_ID}`).kind, 'help', 'no seeds any more');
 });
 
 test('sessions are found by id or path, only inside the session directories', async () => {

@@ -53,7 +53,7 @@ export function listIdentity(e: BotEntry, registry: Registry): string {
 
 /** Blank lines on both sides keep the table a block of its own (Element renders Matrix HTML tables). */
 export function listTable(stopped: boolean, rows: string[][]): string {
-  const columns = ['Hand', 'Model', 'Seed', 'Home', ...(stopped ? ['Size'] : []), 'Activity', 'Creator'];
+  const columns = ['Hand', 'Model', 'Home', ...(stopped ? ['Size'] : []), 'Activity', 'Creator'];
   return `\n| ${columns.join(' | ')} |\n| ${columns.map(() => '---').join(' | ')} |\n` +
     rows.map(row => `| ${row.join(' | ')} |`).join('\n') + '\n\n';
 }

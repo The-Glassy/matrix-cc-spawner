@@ -59,7 +59,8 @@ test('config: template on first run, deny-all warnings, OS split enforced', asyn
     assert.ok(existsSync(cfgPath), 'template written');
     assert.equal(statSync(cfgPath).mode & 0o777, 0o600);
     const template = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    assert.deepEqual([template.allowedRooms, template.allowedUsers, template.maxSessions, template.handMemoryMax], [[], [], 4, '4G']);
+    assert.deepEqual([template.allowedRooms, template.allowedUsers, template.maxSessions, template.handMemoryMax, template.botChainLimit, template.ignoreAgentChatter],
+      [[], [], 'auto', '4G', 30, false]);
     writeFileSync(join(dir, 'as.json'), '{"homeserver":"https://x","server_name":"x","as_token":"t"}');
     const base = { appserviceFile: join(dir, 'as.json') };
     writeFileSync(cfgPath, JSON.stringify(base));
@@ -112,6 +113,12 @@ test('config: collaborative controls default, optional owner, strict boolean val
     assert.throws(() => load({ handMemoryMax: 'lots' }), /handMemoryMax/);
     assert.equal(load({ handMemoryMax: '' }).handMemoryMax, '');
     assert.throws(() => load({ maxSessions: 0 }), /maxSessions/);
+    assert.throws(() => load({ maxSessions: 'lots' }), /maxSessions/);
+    assert.equal(load({ maxSessions: 7 }).maxSessions, 7);
+    assert.ok(load({ maxSessions: 'auto' }).maxSessions >= 1, 'auto: derived from this host');
+    assert.throws(() => load({ memoryHeadroom: 'some' }), /memoryHeadroom/);
+    assert.throws(() => load({ botChainLimit: -1 }), /botChainLimit/);
+    assert.equal(load({ botChainLimit: 0 }).botChainLimit, 0);
     for (const creatorOnlyControls of [null, 0, 1, 'false', 'true']) assert.throws(() => load({ creatorOnlyControls }), /creatorOnlyControls must be a boolean/);
   } finally {
     if (previous === undefined) delete process.env.CC_SPAWNER_CONFIG;
@@ -144,4 +151,19 @@ test('config: a hand\'s terminal is 50 rows unless said otherwise; sizes are val
     if (previous === undefined) delete process.env.CC_SPAWNER_CONFIG;
     else process.env.CC_SPAWNER_CONFIG = previous;
   }
+});
+
+test('concurrency from the hardware: (RAM − headroom) ÷ per-hand cap, at most one per CPU, at least one', async () => {
+  const { deriveMaxSessions, hostMemoryBytes, parseSize } = await import('../src/config.js');
+  assert.equal(parseSize('4G'), 4 * 2 ** 30);
+  assert.equal(parseSize('512M'), 512 * 2 ** 20);
+  assert.equal(parseSize('2.5G'), Math.floor(2.5 * 2 ** 30));
+  assert.throws(() => parseSize('lots'), /bad size/);
+  const GiB = 2 ** 30;
+  assert.equal(deriveMaxSessions(18 * GiB, 6, '4G', '2G'), 4);
+  assert.equal(deriveMaxSessions(64 * GiB, 4, '4G', '2G'), 4, 'one per CPU at most');
+  assert.equal(deriveMaxSessions(3 * GiB, 8, '4G', '2G'), 1, 'at least one');
+  assert.equal(deriveMaxSessions(18 * GiB, 8, '', '2G'), 4, 'no cap configured: counted at 4G');
+  assert.equal(deriveMaxSessions(18 * GiB, 8, '50%', '2G'), 4);
+  assert.equal(hostMemoryBytes('MemTotal:       18874368 kB\nMemFree: 1 kB\n'), 18 * GiB, 'Incus scopes /proc/meminfo to the container');
 });

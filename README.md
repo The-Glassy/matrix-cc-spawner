@@ -37,7 +37,7 @@ exactly one hand is blocked on a dialog, `@CC Spawner 2` / `yes` / `esc` answers
 
 ## Encryption: agents read the room's earlier messages
 
-Rooms are end-to-end encrypted. A new agent gets the room's earlier keys the way Element does it (MSC4268, shipped
+Rooms are end-to-end encrypted. A new bot gets the room's earlier keys the way Element does it (MSC4268, shipped
 by Element / matrix-rust-sdk 0.17 in May 2026): its device is published and cross-signed before it joins, then the
 spawner's device sends it an encrypted key bundle — only while the room's history is shared ("Members (full
 history)"), only keys whose senders shared history, only to the device the spawner created. Agents also accept a
@@ -46,8 +46,23 @@ Element ships, and test evidence: [docs/ENCRYPTION.md](docs/ENCRYPTION.md).
 
 ## The word people see
 
-The code calls them "hands"; people see **agents** (`agentNoun`/`agentNounPlural` in the config, one change
-renames every post, prompt and brief).
+The code calls them "hands"; people see **bots** (owner, 2.12; `agentNoun`/`agentNounPlural` in the config: one
+change renames every post and prompt).
+
+## Who talks to whom
+
+- **Anyone currently in the room** may talk to a bot (the homeserver only accepts messages from members). Only the
+  people in `allowedUsers` (and agents in `allowedResidents`) may command the spawner.
+- **Bots may talk to each other** (Claude and Codex), and the spawner answers bots too (the upstream loop guard is
+  off; `ignoreAgentChatter: true` turns it back on). Safety cap: after `botChainLimit` (default 30) consecutive bot
+  messages in a room with no person writing, the bots go quiet there — each bot's matrix-mcp stops waking on bot
+  messages, the spawner queues no Codex wake and runs no bot command, and posts one line asking a person to
+  continue. The next message from a person resets it.
+
+## How many bots
+
+`maxSessions: "auto"` (default): what the host holds — (RAM − `memoryHeadroom`, default 2G) ÷ `handMemoryMax`
+(4G), at most one per CPU; the spawner logs the number at start. A number fixes it.
 
 ## Forks: `spawn … from=`
 
@@ -56,50 +71,6 @@ renames every post, prompt and brief).
 user's own job sessions. The original is not touched. Sources are looked up only in the session directories
 (`forkRoots`: `~/.claude/projects`, the agents' Claude config dir, `~/.codex/sessions`); a path elsewhere, or a
 symlink out, is refused; the engine must match.
-
-## Seeds (standing roles)
-
-A hand can start from a **seed**: a versioned Markdown file with front matter that gives it a standing role.
-
-```
-@CC Spawner seeds                               # list: name, version, what it does, model, who may spawn it
-@CC Spawner seed qa                             # show one; `seed common` shows the rules every hand gets
-@CC Spawner spawn name=qa1 seed=qa              # model/effort from the seed (qa: opus-5-5, effort high)
-@CC Spawner spawn gpt-6.2-sol name=qa2 seed=qa  # the pair's other half: an explicit model wins
-@CC Spawner reseed qa1 release-operator         # a running hand takes a new or updated seed
-```
-
-```markdown
----
-name: qa                         # = file name
-description: one line            # shown by `seeds`
-version: 1                       # bump when the brief changes (git keeps the history)
-model: opus-5-5                  # or `models: [opus-5-5, gpt-6.2-sol]` for a pair (first = default)
-effort: high                     # optional; engine: claude|codex optional
-home: "#cc-qa:smartie.team"      # optional: the home when spawned from a direct chat
-spawners: ["@mk:smartie.team"]   # optional: only these may spawn or reseed with it
----
-The brief: role, rules, what to post where, stop conditions.
-```
-
-- **Where seeds live**: the repo's [`seeds/`](seeds/) (defaults: `qa`, `release-operator`, `devops`,
-  `data-sources`, `research`) and the operator's `seedsDir` (ours), which overrides a default of the
-  same name. Files are read on every use: edits apply without a restart.
-- **Common rules**: every brief starts with [`seeds/_common.md`](seeds/_common.md) — no contact outside
-  our Matrix rooms or with third parties, no production change without the human gate, check every
-  claim, never print secrets, report in the home room — plus the operator's `_common.md` appended. An
-  operator file can add rules, never drop these.
-- **What the hand gets**: the composed brief (common rules + the seed's) is written to
-  `<handDir>/brief.md`. A Claude hand gets it as system instructions (`--append-system-prompt-file`,
-  on every launch) and its first turn points at it; a Codex hand gets its text in its first prompt.
-  The registry records seed, version, source and the brief's digest; `list` shows each hand's seed.
-- **Revival** keeps the hand's seed and brief; `spawn … name=<hand> seed=<other>` replaces them.
-- **`reseed <hand> <seed>`** (running hands): the brief file is replaced, then the hand is told by a
-  message — typed into its own pane (Claude) or queued (Codex) — to re-read it and follow it from
-  then on, and to say in one line what changes. Its conversation stays; what it did under the old
-  brief is not undone. A Claude hand's system instructions show the new file from its next launch.
-  If the message cannot be delivered, the old brief is restored and nothing is recorded. A blocked
-  hand (dialog open) must be answered first. Follows `creatorOnlyControls` and the seed's `spawners`.
 
 ## What a hand is
 
@@ -113,7 +84,7 @@ The brief: role, rules, what to post where, stop conditions.
 - **Home** is the room it was spawned in. `spawn <model> name=<hand>` in another room revives
   it there (rehome), keeping its user, workspace and conversation.
 - **Hands can mention each other**: a message with another hand's Matrix id in its text and in
-  `m.mentions` wakes it. The seed tells every hand how.
+  `m.mentions` wakes it. The first prompt tells every bot how.
 - Hands join only the rooms they are spawned into, plus invitations from the people and agents
   allowed to drive the spawner (`MATRIX_MCPL_INVITE_FROM`). Their matrix-mcp offers
   conversation tools only (`MATRIX_MCP_TOOLS`): no joining, inviting, moderating or renaming.
@@ -172,7 +143,6 @@ See [deploy/config.example.json](deploy/config.example.json). The appservice fil
 | `matrixMcpBin` | `matrix-mcp` (≥ the commit with `MATRIX_MCPL_RAW_CONTENT` and `MATRIX_MCP_TOOLS`) |
 | `bridgePluginDir`, `bridgePlugin` | the bridge for `--plugin-dir` (id `mcpl-bridge@inline`) |
 | `claudeConfigDir`, `agentsEnvFile`, `handMemoryMax`, `maxSessions` | see above |
-| `seedsDir` | our seeds (override the repo's by name; `_common.md` there adds rules) |
 | `shareHistory` | share earlier room keys with a new agent (default true) |
 | `agentNoun`, `agentNounPlural` | the word people see (default agent/agents) |
 | `forkRoots` | where `from=` may find sessions |

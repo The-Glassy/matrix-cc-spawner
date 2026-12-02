@@ -17,10 +17,7 @@
  *   help
  */
 export type Command =
-  | { kind: 'spawn'; model: string; friendly?: string; effort?: string; engine?: 'claude' | 'codex'; seed?: string; from?: string }
-  | { kind: 'seeds' }
-  | { kind: 'seed'; name: string }
-  | { kind: 'reseed'; target: string; seed: string }
+  | { kind: 'spawn'; model: string; friendly?: string; effort?: string; engine?: 'claude' | 'codex'; from?: string }
   | { kind: 'model'; target: string; model?: string; effort?: string }
   | { kind: 'rename'; target: string; friendly: string }
   | { kind: 'models' }
@@ -127,10 +124,7 @@ export const USAGE = [
   '`delete <hand> force-legacy` — configured admins only: preview legacy paths/bot IDs, then use the separate expiring confirmation token shown. No creation attestation is fabricated.',
   '`list stopped [mine|by=<@user:server>|by=unknown] [by size]` — filter by recorded creator; show bounded apparent work-dir sizes in MB (GB at 1,000 MB), largest measured first with by size; partial/unknown sizes are labelled.',
   '`delete <hand> [confirm]` — creator/owner only, regardless of creatorOnlyControls; stopped hands only. Without confirm, preview registry entries, hand dir, workDir and the Matrix user\'s retirement; confirm permanently removes them (only users the spawner created are retired: they leave their rooms and every device is logged out). Replies here.',
-  '`spawn [<model>] name=<n> seed=<seed>` — start the hand from a seed (a standing role: the common rules + its brief); model and effort default to the seed\'s',
   '`spawn <model> name=<n> from=<session id | .jsonl path>` — a new hand that starts as a fork of an earlier Claude Code or Codex conversation (it keeps that history; the original is not touched)',
-  '`seeds` — the seeds, one line each; `seed <name>` — show one (`seed common`: the rules every hand gets)',
-  '`reseed <hand> <seed>` — give a running hand a new or updated seed: its brief file is replaced and the hand is told by a message to re-read it and follow it from then on (its conversation stays)',
   '`stop <name>` — stop a hand (identity and conversation are kept; `spawn` the same name revives it, optionally with a new home/model)',
   '`peek <name> [lines] [here]` — terminal tail (default 20 lines), in a direct chat by default; here shares it with everyone in the invoking room',
   '`answer <name> <choice>` — answer a hand\'s pending question or permission prompt (`2`, `1,3`, `yes`/`no`, `text: …`, or `esc`)',
@@ -335,7 +329,6 @@ export function parseCommand(body: string): Command {
       let friendly: string | undefined;
       let effort: string | undefined;
       let engine: 'claude' | 'codex' | undefined;
-      let seed: string | undefined;
       let from: string | undefined;
       for (const tok of tokens.slice(1)) {
         const kv = tok.match(/^([a-z]+)=(.*)$/);
@@ -355,10 +348,6 @@ export function parseCommand(body: string): Command {
             }
             from = value;
           }
-          else if (key === 'seed') {
-            if (!/^[a-z0-9][a-z0-9-]{0,31}$/i.test(value)) return { kind: 'help', error: `bad seed name \`${value}\`` };
-            seed = value.toLowerCase();
-          }
           else return { kind: 'help', error: `unknown option \`${key}=\`` };
         } else if (!model) {
           model = tok;
@@ -366,26 +355,10 @@ export function parseCommand(body: string): Command {
           return { kind: 'help', error: `unexpected token \`${tok}\`` };
         }
       }
-      // With a seed the model may come from it: actions resolve and validate it then.
-      if (seed && !model) {
-        if (friendly !== undefined && !/^(?:[A-Za-z0-9-]+|hand:[A-Za-z0-9%_.~-]+)$/i.test(friendly)) {
-          return { kind: 'help', error: `bad name \`${friendly}\` — use 1-24 chars of [A-Za-z0-9-], or a listed hand target` };
-        }
-        return { kind: 'spawn', model: '', friendly, effort, seed, ...(engine ? { engine } : {}), ...(from ? { from } : {}) };
-      }
       const command = buildSpawnCommand(model, friendly, effort, engine);
       if (command.kind !== 'spawn') return command;
-      return { ...command, ...(engine ? { engine } : {}), ...(seed ? { seed } : {}), ...(from ? { from } : {}) };
+      return { ...command, ...(engine ? { engine } : {}), ...(from ? { from } : {}) };
     }
-    case 'seeds':
-      return extra(1) ?? { kind: 'seeds' };
-    case 'seed':
-      if (!tokens[1]) return { kind: 'help', error: 'seed needs a name — `seed <name>`; `seeds` lists them' };
-      return extra(2) ?? { kind: 'seed', name: tokens[1].toLowerCase() };
-    case 'reseed':
-      if (!tokens[1] || !tokens[2]) return { kind: 'help', error: 'reseed needs a hand and a seed — `reseed <hand> <seed>`' };
-      if (!/^[a-z0-9][a-z0-9-]{0,31}$/i.test(tokens[2])) return { kind: 'help', error: `bad seed name \`${tokens[2]}\`` };
-      return extra(3) ?? { kind: 'reseed', target: tokens[1], seed: tokens[2].toLowerCase() };
     case 'model': {
       if (!tokens[1]) return { kind: 'help', error: 'model needs a hand — `model <hand> [<model>] [effort=...]`' };
       let model: string | undefined;

@@ -8,7 +8,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import { canonicalHandTarget, handIdentityName, handLocalpart, isHandTarget, matrixDisplayName } from './names.js';
 import type { PendingQuestion } from './question.js';
-import type { SeedRecord } from './seeds.js';
 
 /**
  * provisioning: written BEFORE any side effect (bot, files, tmux) so a crash or
@@ -91,8 +90,6 @@ export interface BotEntry {
   paneWindowRows?: number;
   /** The earlier conversation this hand was forked from (`spawn … from=`). */
   forkedFrom?: { engine: 'claude' | 'codex'; id: string };
-  /** The seed (standing role) the hand runs on; its composed brief is <handDir>/brief.md. */
-  seed?: SeedRecord;
   /** A dialog the session is blocked on (posted to the home room). */
   pendingQuestion?: PendingQuestion;
   /** Snapshot only: no TUI is left open while waiting for a Matrix answer. */

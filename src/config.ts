@@ -10,7 +10,7 @@
  * referenced by path.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { availableParallelism, homedir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 
 export interface SpawnerConfig {
@@ -48,8 +48,17 @@ export interface SpawnerConfig {
   allowedResidents: (string | '*')[];
   /** Invitations a hand's matrix-mcp accepts (default: allowedUsers + allowedResidents). */
   handInviteFrom?: string[];
-  /** Max concurrently alive hands. */
+  /** Max concurrently alive hands. In the file also "auto" (the default): what the host holds —
+   *  (RAM − memoryHeadroom) ÷ handMemoryMax, at most one per CPU — resolved at start. */
   maxSessions: number;
+  /** RAM kept free for the spawner, tmux and the system when maxSessions is "auto" (default 2G). */
+  memoryHeadroom?: string;
+  /** Consecutive bot messages in a room, with no person writing, before bots go quiet there
+   *  (default 30; 0 = no cap). Hands' matrix-mcp and the spawner apply the same rule. */
+  botChainLimit?: number;
+  /** Answer no bot that mentions the spawner without a command (the upstream loop guard).
+   *  Default false (owner, 2.12): bots may talk to the spawner and each other; botChainLimit caps it. */
+  ignoreAgentChatter?: boolean;
   /** Reap a hand after this long without a PUBLIC Matrix message (default 24h). */
   inactivityMs: number;
   /** Reaper sweep interval (default 10 min). */
@@ -106,8 +115,6 @@ export interface SpawnerConfig {
    *  where hands share a uid with long-lived non-dumpable daemons (systemd --user, ssh-agent).
    *  Default false: upstream's rule, every unreadable same-uid process blocks. */
   livenessIgnoreOlderProcesses?: boolean;
-  /** Our seeds (standing roles), overriding the repo's seeds/ by name; an `_common.md` here adds rules to every brief. */
-  seedsDir?: string;
   /** Share a room's earlier messages with a hand that joins it (MSC4268 key bundle, sent by
    *  the spawner's own device; only while the room's history is shared). Default true. */
   shareHistory?: boolean;
@@ -148,7 +155,10 @@ const DEFAULTS: SpawnerConfig = {
   creatorOnlyControls: false,
   allowedResidents: [],
   devMode: false,
-  maxSessions: 4,
+  maxSessions: 0, // resolved at start: "auto" (or absent) → deriveMaxSessions
+  memoryHeadroom: '2G',
+  botChainLimit: 30,
+  ignoreAgentChatter: false,
   inactivityMs: 24 * 60 * 60 * 1000,
   reapIntervalMs: 10 * 60 * 1000,
   watchIntervalMs: 20 * 1000,
@@ -194,7 +204,9 @@ export function validateConfig(cfg: SpawnerConfig): SpawnerConfig {
   }
   if (cfg.botUsers !== undefined) new RegExp(cfg.botUsers);
   if (cfg.handMemoryMax && !MEMORY.test(cfg.handMemoryMax)) throw new Error('handMemoryMax must be a systemd size such as 4G (or empty for no cap)');
-  if (!Number.isInteger(cfg.maxSessions) || cfg.maxSessions < 1) throw new Error('maxSessions must be a positive whole number');
+  if (!Number.isInteger(cfg.maxSessions) || cfg.maxSessions < 1) throw new Error('maxSessions must be a positive whole number or "auto"');
+  if (cfg.memoryHeadroom !== undefined && !/^\d+(\.\d+)?[KMGT]?$/.test(cfg.memoryHeadroom)) throw new Error('memoryHeadroom must be a size such as 2G');
+  if (cfg.botChainLimit !== undefined && (!Number.isInteger(cfg.botChainLimit) || cfg.botChainLimit < 0)) throw new Error('botChainLimit must be a whole number (0 = no cap)');
 
   const cells = (key: 'paneRows' | 'paneCols' | 'paneMaxRows', min: number, max: number): void => {
     const n = cfg[key];
@@ -217,10 +229,12 @@ export function loadConfig(): SpawnerConfig {
     fileCfg = JSON.parse(readFileSync(path, 'utf8')) as Partial<SpawnerConfig>;
   } else {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(path, JSON.stringify(DEFAULTS, null, 2) + '\n', { mode: 0o600 });
+    writeFileSync(path, JSON.stringify({ ...DEFAULTS, maxSessions: 'auto' }, null, 2) + '\n', { mode: 0o600 });
     console.warn(`[config] wrote template config to ${path} — fill in allowedRooms and allowedUsers (currently deny-all)`);
   }
-  const cfg: SpawnerConfig = { ...DEFAULTS, ...fileCfg };
+  const { maxSessions: maxSetting, ...rest } = fileCfg as Partial<Omit<SpawnerConfig, 'maxSessions'>> & { maxSessions?: number | 'auto' };
+  const cfg: SpawnerConfig = { ...DEFAULTS, ...rest, maxSessions: typeof maxSetting === 'number' ? maxSetting : 0 };
+  if (maxSetting !== undefined && maxSetting !== 'auto' && typeof maxSetting !== 'number') throw new Error('maxSessions must be a positive whole number or "auto"');
 
   const envNum = (name: string, current: number): number => {
     const raw = process.env[name];
@@ -234,6 +248,12 @@ export function loadConfig(): SpawnerConfig {
   cfg.watchIntervalMs = envNum('CC_SPAWNER_WATCH_INTERVAL_MS', cfg.watchIntervalMs);
 
   if (!existsSync(cfg.appserviceFile)) throw new Error(`appserviceFile: nothing at ${cfg.appserviceFile}`);
+  if (cfg.handMemoryMax && !MEMORY.test(cfg.handMemoryMax)) throw new Error('handMemoryMax must be a systemd size such as 4G (or empty for no cap)');
+  if (cfg.memoryHeadroom !== undefined && !/^\d+(\.\d+)?[KMGT]?$/.test(cfg.memoryHeadroom)) throw new Error('memoryHeadroom must be a size such as 2G');
+  if (maxSetting === undefined || maxSetting === 'auto') {
+    cfg.maxSessions = deriveMaxSessions(hostMemoryBytes(), availableParallelism(), cfg.handMemoryMax, cfg.memoryHeadroom);
+    console.warn(`[config] maxSessions auto: ${cfg.maxSessions} (RAM ${Math.round(hostMemoryBytes() / 2 ** 30)} GiB − ${cfg.memoryHeadroom ?? '2G'} headroom, ${cfg.handMemoryMax || '4G'} per hand, ${availableParallelism()} CPUs)`);
+  }
   if (cfg.allowedRooms.length === 0) {
     console.warn('[config] allowedRooms is empty — every command will be denied until it is populated');
   }
@@ -255,4 +275,29 @@ export function handInviteFrom(cfg: Pick<SpawnerConfig, 'handInviteFrom' | 'allo
 
 export function handDmAllowlist(cfg: Pick<SpawnerConfig, 'handDmAllowlist' | 'allowedUsers'>): string[] {
   return cfg.handDmAllowlist ?? cfg.allowedUsers;
+}
+
+/** A systemd-style size ("4G", "512M", "2.5G") in bytes. */
+export function parseSize(size: string): number {
+  const m = size.match(/^(\d+(?:\.\d+)?)([KMGT]?)$/);
+  if (!m) throw new Error(`bad size ${size}`);
+  return Math.floor(Number(m[1]) * 1024 ** ' KMGT'.indexOf(m[2] || ' '));
+}
+
+/** RAM as this host (container) sees it: /proc/meminfo, which Incus scopes to the container. */
+export function hostMemoryBytes(meminfo?: string): number {
+  try {
+    const text = meminfo ?? readFileSync('/proc/meminfo', 'utf8');
+    const kb = Number(text.match(/^MemTotal:\s+(\d+) kB/m)?.[1]);
+    if (Number.isFinite(kb) && kb > 0) return kb * 1024;
+  } catch {
+    /* fall through */
+  }
+  return totalmem();
+}
+
+/** How many hands the host holds: (RAM − headroom) ÷ per-hand cap, at most one per CPU, at least 1. */
+export function deriveMaxSessions(memoryBytes: number, cpus: number, handMemoryMax = '4G', headroom = '2G'): number {
+  const perHand = parseSize(/^\d+(\.\d+)?[KMGT]?$/.test(handMemoryMax) ? handMemoryMax : '4G');
+  return Math.max(1, Math.min(cpus, Math.floor((memoryBytes - parseSize(headroom)) / perHand)));
 }

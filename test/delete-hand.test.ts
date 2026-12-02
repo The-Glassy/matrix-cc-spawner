@@ -975,12 +975,12 @@ test('compact lists: dozens of hands, safe room names, relative activity and no 
     if (command === 'list') for (const e of f.registry.all()) f.registry.update(e, { status: 'alive' });
     const result = await f.run(command);
     assert.equal(result.content.split('\n').length, 42);
-    assert.match(result.content, /:\n\n\| Hand \| Model \| Seed \| Home \| (Size \| )?Activity \| Creator \|\n/);
+    assert.match(result.content, /:\n\n\| Hand \| Model \| Home \| (Size \| )?Activity \| Creator \|\n/);
     assert.ok(result.content.endsWith('\n\n'));
     const rows = result.content.split('\n').filter(line => line.startsWith('| **'));
     assert.equal(rows.length, 36);
     // Cells carry no escaped pipes at all: registry text is written with character references.
-    for (const row of rows) assert.equal(row.split('|').length, command === 'list stopped' ? 9 : 8, row);
+    for (const row of rows) assert.equal(row.split('|').length, command === 'list stopped' ? 8 : 7, row);
     assert.equal(result.content.match(/\| 10 d ago \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\) \|/g)?.length, 36);
     assert.match(result.content, /\[a &#62; &#42;&#42;b&#42;&#42; &#91;&#91;msg&#58;123&#93;&#93;\]\(https:\/\/matrix\.to\/#\/!room0%3Atest\)/);
     assert.match(result.content, /\[room 35\]\(https:\/\/matrix\.to\/#\/!room35%3Atest\)/);
@@ -1038,17 +1038,17 @@ test('tables keep model in both lists, escape cells, preserve unknowns and separ
   const f = fixture();
   const a = f.add({ roomName: 'road | map', lastActivity: 'invalid', spawnedBy: { userId: U(1), username: 'A | B\n**C**' } });
   let result = (await f.run('list stopped')).content;
-  assert.match(result, /\n\n\| Hand \| Model \| Seed \| Home \| Size \| Activity \| Creator \|\n/);
-  assert.match(result, /\| \*\*Pathfinder\*\* \| claude-opus-5-5 \| — \|/);
+  assert.match(result, /\n\n\| Hand \| Model \| Home \| Size \| Activity \| Creator \|\n/);
+  assert.match(result, /\| \*\*Pathfinder\*\* \| claude-opus-5-5 \|/);
   assert.match(result, /activity unknown \| A &#124; B &#42;&#42;C&#42;&#42; \|\n\n$/);
   const rows = result.split('\n').filter(line => line.startsWith('| **'));
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].split('|').length, 9);
+  assert.equal(rows[0].split('|').length, 8);
   assert.ok(!result.includes('\\'), 'no backslash escapes: references carry no delimiter');
   f.registry.update(a, { status: 'alive', roomName: '', roomId: '', spawnedBy: undefined });
   result = (await f.run('list')).content;
-  assert.match(result, /\n\n\| Hand \| Model \| Seed \| Home \| Activity \| Creator \|\n/);
-  assert.match(result, /\| \*\*Pathfinder\*\* \| claude-opus-5-5 \| — \| home unknown \| activity unknown \| unknown \|\n\n$/);
+  assert.match(result, /\n\n\| Hand \| Model \| Home \| Activity \| Creator \|\n/);
+  assert.match(result, /\| \*\*Pathfinder\*\* \| claude-opus-5-5 \| home unknown \| activity unknown \| unknown \|\n\n$/);
 });
 
 test('upper-case HAND: is the reserved namespace, not an imported alias', async () => {

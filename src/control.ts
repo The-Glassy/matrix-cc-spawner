@@ -24,6 +24,7 @@ import { parseCommand } from './commands.js';
 import { isResident, type SpawnerConfig } from './config.js';
 import type { IncomingMessage } from './mcpl-client.js';
 import type { Notifier } from './notifier.js';
+import { BotChain, quietNotice } from './bot-chain.js';
 
 const log = (msg: string) => console.log(`${new Date().toISOString()} [control] ${msg}`);
 
@@ -92,6 +93,7 @@ export class MatrixControl {
   private stale = new Map<string, { count: number; where: Where }>();
   private staleTimer?: NodeJS.Timeout;
   private staleNotices = 0;
+  private readonly chain: BotChain;
 
   constructor(
     private readonly me: SpawnerIdentity,
@@ -103,7 +105,9 @@ export class MatrixControl {
     private readonly roomName: (roomId: string) => string | undefined,
     private readonly handName: (userId: string) => string | undefined,
     private readonly wake?: { onMessage(m: IncomingMessage): void },
-  ) {}
+  ) {
+    this.chain = new BotChain(config.botChainLimit ?? 0, (u) => u === me.userId || isResident(config, u));
+  }
 
   get name(): string {
     return this.me.displayName;
@@ -117,6 +121,13 @@ export class MatrixControl {
   onIncoming(messages: IncomingMessage[]): void {
     for (const m of messages) {
       if (m.sender === this.me.userId) continue;
+      const chain = this.chain.note(m.roomId, m.sender);
+      if (chain === 'just-paused') void this.notifier.reply(this.whereOf(m), quietNotice(this.config.botChainLimit ?? 0), []);
+      if (chain !== 'ok') {
+        // Past the bot-to-bot cap: no Codex wake, no bot command, until a person writes.
+        if (this.actions.isHand(m.sender)) this.actions.noteActivity(m.sender, 'message', m.timestampMs);
+        continue;
+      }
       this.wake?.onMessage(m);
       if (this.actions.isHand(m.sender)) this.actions.noteActivity(m.sender, 'message', m.timestampMs);
       this.intake = this.intake
@@ -162,7 +173,7 @@ export class MatrixControl {
     // `help`, and a known command that was rejected (bad model, effort, name…),
     // so an agent can correct itself.
     const chatter = cmd.kind === 'help' && (cmd.unknownVerb || body.trim() === '');
-    if (invoker.kind === 'resident' && chatter) {
+    if (invoker.kind === 'resident' && chatter && this.config.ignoreAgentChatter) {
       log(`ignoring non-command mention from agent ${invoker.userId}: ${JSON.stringify(body.slice(0, 120))}`);
       return;
     }
@@ -182,6 +193,8 @@ export class MatrixControl {
     }
     if (where.kind === 'room') await this.notifier.reply(where, `${m.sender} ${result.content}`, [m.sender]);
     else await this.notifier.reply(where, result.content, []);
+    // The spawner is a bot too: its reply counts toward the room's bot-to-bot chain.
+    this.chain.note(m.roomId, this.me.userId);
   }
 
   /** Commands that arrived while the spawner was not listening: never run stale

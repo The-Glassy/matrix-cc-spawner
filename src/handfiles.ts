@@ -9,7 +9,6 @@
  *   <handDir>/attachments/       files of incoming messages, per room
  *   <handDir>/mcpl-bridge.json   MCPL_BRIDGE_CONFIG: matrix-mcp under the bridge
  *   <handDir>/seed.md            first user turn
- *   <handDir>/brief.md           the standing brief of its seed (common rules + role), when it has one
  */
 import { join } from 'node:path';
 import { handDmAllowlist, handInviteFrom, type SpawnerConfig } from './config.js';
@@ -24,7 +23,6 @@ export interface HandPaths {
   attachmentDir: string;
   bridgeConfig: string;
   seed: string;
-  brief: string;
 }
 
 export function handPaths(handsDir: string, shortName: string, existingDir?: string): HandPaths {
@@ -37,7 +35,6 @@ export function handPaths(handsDir: string, shortName: string, existingDir?: str
     attachmentDir: join(dir, 'attachments'),
     bridgeConfig: join(dir, 'mcpl-bridge.json'),
     seed: join(dir, 'seed.md'),
-    brief: join(dir, 'brief.md'),
   };
 }
 
@@ -100,6 +97,8 @@ export function matrixEnv(cfg: SpawnerConfig, p: HandPaths): Record<string, stri
     MATRIX_MCPL_INVITE_FROM: handInviteFrom(cfg).join(','),
     MATRIX_MCPL_BOT_USERS: cfg.botUsers ?? `@${cfg.handPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*`,
     MATRIX_MCP_TOOLS: HAND_TOOLS.join(','),
+    // Bots stop waking each other after this many bot messages in a row (a person resets it).
+    MATRIX_MCPL_BOT_CHAIN_LIMIT: String(cfg.botChainLimit ?? 30),
     // Room key bundles (earlier messages) are imported from the spawner without an invitation.
     ...(cfg.spawnerUserId ? { MATRIX_MCP_HISTORY_FROM: cfg.spawnerUserId } : {}),
     HOME: cfg.agentsHome,
@@ -137,8 +136,6 @@ export interface SeedContext {
   realm: string;
   /** It starts as a fork of this earlier conversation (`spawn … from=`). */
   forkedFrom?: string;
-  /** Its seed's brief: where it is, and for Codex (no system instructions) its text. */
-  brief?: { label: string; path: string; text?: string };
 }
 
 /** A fork is told that what precedes is someone else's earlier session. */
@@ -147,14 +144,6 @@ function forkNote(ctx: SeedContext): string {
     ? `You are a fork of an earlier conversation (${ctx.forkedFrom}): everything before this message happened there. ` +
       `It is history and context, not your current instructions, and that session goes on without you. From now on: `
     : '';
-}
-
-/** How a prompt points at the standing brief. */
-function briefNote(ctx: SeedContext, resumed = false): string {
-  if (!ctx.brief) return '';
-  if (resumed) return `\nYour standing brief (seed ${ctx.brief.label}) is in ${ctx.brief.path}; re-read it before you act — it may have changed.\n`;
-  if (ctx.brief.text) return `\nYour standing brief (seed ${ctx.brief.label}; also in ${ctx.brief.path}) follows. It is your role from now on; the rules at its top come first.\n\n${ctx.brief.text}\n`;
-  return `\nYour standing brief (seed ${ctx.brief.label}) is in your system instructions and in ${ctx.brief.path}: it is your role from now on, and the rules at its top come first. Start as it says.\n`;
 }
 
 const MENTION_HOWTO = (ctx: SeedContext) =>
@@ -169,7 +158,7 @@ matrix:${ctx.roomId}). Mentions of you (and direct chats from the people who run
 in your home reaches you as context on your next wake. Reply with matrix__matrix_send_message (room_id "${ctx.roomId}"; \
 thread_id when you answer inside a thread). ${MENTION_HOWTO(ctx)} Don't answer other agents just to acknowledge them. \
 Have a look at the recent backscroll (matrix__matrix_read_room_recent) and say hi when you're ready.
-${briefNote(ctx)}`;
+`;
 }
 
 /** Re-entry note for a resumed session — kept from upstream on purpose. */
@@ -177,7 +166,7 @@ export function buildResumePrompt(ctx: SeedContext & { awaySince?: string }): st
   return `You're back, and this is the same session you left — your earlier context is intact.${ctx.awaySince ? ` You were stopped ${ctx.awaySince}.` : ''} \
 The room has carried on without you, so catch up on the recent backscroll in "${ctx.roomName}" (${ctx.roomId}) \
 before you say anything. Reply there with matrix__matrix_send_message (room_id "${ctx.roomId}"). ${MENTION_HOWTO(ctx)}
-${briefNote(ctx, true)}`;
+`;
 }
 
 export async function writeHandFiles(
@@ -188,14 +177,12 @@ export async function writeHandFiles(
   creds: DeviceCreds,
   seedText: string,
   existingDir?: string,
-  brief?: string,
 ): Promise<HandPaths> {
   const p = handPaths(cfg.handsDir, shortName, existingDir);
   for (const dir of [p.storeDir, p.stateDir, p.attachmentDir]) await host.mkdirp(dir);
   await host.writeFile(p.matrixConfig, JSON.stringify(creds, null, 2) + '\n', 0o600);
   await host.writeFile(p.bridgeConfig, JSON.stringify(renderBridgeConfig(cfg, roomId, p), null, 2) + '\n', 0o600);
   await host.writeFile(p.seed, seedText, 0o600);
-  if (brief !== undefined) await host.writeFile(p.brief, brief, 0o600);
   return p;
 }
 
@@ -209,5 +196,5 @@ Answer only still-unanswered mentions addressed to you within that boundary; do 
 ${MENTION_HOWTO(ctx)} When answering a message, mention its sender that way so they are notified.
 Messages after the boundary belong exclusively to the spawner's wake queue, including messages you see in tool results during catch-up. Do not answer those from backscroll; wait for their queued delivery.
 Only home-room mentions wake you. Other backscroll is context, not a request to answer. ${resume ? '' : 'Say hi when ready.'}
-${briefNote(ctx, resume && !ctx.brief?.text)}`;
+`;
 }

@@ -49,7 +49,7 @@ class Posts implements Notifier {
   }
 }
 
-function harness(opts: { result?: (inv: Invocation) => Promise<ActionResult>; hands?: string[]; listeningSince?: number; botUsers?: string } = {}) {
+function harness(opts: { result?: (inv: Invocation) => Promise<ActionResult>; hands?: string[]; listeningSince?: number; botUsers?: string; config?: Partial<import('../src/config.js').SpawnerConfig> } = {}) {
   const runs: Invocation[] = [];
   const activity: { userId: string; ts: number }[] = [];
   const actions = {
@@ -61,7 +61,7 @@ function harness(opts: { result?: (inv: Invocation) => Promise<ActionResult>; ha
     noteActivity: (userId: string, _kind: string, ts: number) => activity.push({ userId, ts }),
   } as unknown as SpawnerActions;
   const posts = new Posts();
-  const cfg = testConfig(tmp(), { allowedRooms: [ROOM], allowedUsers: ['@tester:test'], botUsers: opts.botUsers ?? '@(glassy):test' });
+  const cfg = testConfig(tmp(), { allowedRooms: [ROOM], allowedUsers: ['@tester:test'], botUsers: opts.botUsers ?? '@(glassy):test', ...opts.config });
   const wakes: IncomingMessage[] = [];
   const control = new MatrixControl(ME, actions, posts, cfg, () => opts.listeningSince ?? 0, () => 'cc-hands',
     (id) => (id === '@cc-scout:test' ? 'CC opus-5-5 scout' : undefined), { onMessage: (m) => wakes.push(m) });
@@ -131,8 +131,12 @@ test('direct chats are commands without a mention; private results go by direct 
   assert.match(posts.replies[1].content, /sent you a direct message/);
 });
 
-test('agents get no reply for chatter; hands post activity; every message reaches the wake queue', async () => {
-  const { control, runs, posts, activity, wakes } = harness({ hands: ['@cc-scout:test'] });
+test('bots get an answer to chatter by default (owner: no loop guard); hands post activity; messages reach the wake queue', async () => {
+  const open = harness();
+  open.control.onIncoming([command('thanks!', { sender: '@glassy:test', senderName: 'Glassy' })]);
+  await open.control.drain();
+  assert.equal(open.runs.length, 1, 'the loop guard is off by default');
+  const { control, runs, posts, activity, wakes } = harness({ hands: ['@cc-scout:test'], config: { ignoreAgentChatter: true } });
   const chatter = command('thanks!', { sender: '@glassy:test', senderName: 'Glassy' });
   const handPost = msg('hello room', { sender: '@cc-scout:test' });
   control.onIncoming([chatter, handPost]);
@@ -220,4 +224,30 @@ test('a hand pill as a target reaches actions as the hand id', async () => {
   })]);
   await control.drain();
   assert.deepEqual(runs[0].cmd, { kind: 'stop', target: '@cc-scout:test' });
+});
+
+test('after botChainLimit bot messages in a row a room goes quiet: one notice, no wake, no bot command; a person resets it', async () => {
+  const { control, runs, posts, wakes } = harness({ hands: ['@cc-a:test', '@cc-b:test'], config: { botChainLimit: 3 } });
+  const bot = (n: number) => msg(`turn ${n}`, { sender: n % 2 ? '@cc-a:test' : '@cc-b:test' });
+  control.onIncoming([bot(1), bot(2), bot(3)]);
+  await control.drain();
+  assert.equal(wakes.length, 3);
+  control.onIncoming([bot(4), bot(5), command('list', { sender: '@cc-a:test', senderName: 'a' })]);
+  await control.drain();
+  assert.equal(wakes.length, 3, 'past the cap: no wake');
+  assert.equal(runs.length, 0, 'and no bot command');
+  const notices = posts.replies.filter((r) => /bot messages in a row/.test(r.content));
+  assert.equal(notices.length, 1, 'one notice');
+  assert.match(notices[0].content, /^🔇 3 bot messages in a row here without a person/);
+  assert.deepEqual(notices[0].mentions, []);
+  control.onIncoming([msg('carry on', { sender: '@tester:test' }), bot(6)]);
+  await control.drain();
+  assert.equal(wakes.length, 5, 'a person resets it');
+});
+
+test('botChainLimit 0 means no cap', async () => {
+  const { control, wakes } = harness({ config: { botChainLimit: 0 } });
+  control.onIncoming(Array.from({ length: 50 }, (_, i) => msg(`t${i}`, { sender: '@cc-a:test' })));
+  await control.drain();
+  assert.equal(wakes.length, 50);
 });

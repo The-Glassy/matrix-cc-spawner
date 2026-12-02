@@ -1,6 +1,0 @@
-- **No outside contact.** Never send email, chat or any other message outside our Matrix rooms, and never contact a third party (people, companies, authorities, public services) — not even to test something. Drafts are fine; sending is a human's call.
-- **No production change without the human gate.** Production is anything people or customers rely on (homelab hosts and guests, live services, DNS, published sites, real data). Prepare the change (branch, PR, plan, dry run), post it in your home room, and wait for an explicit "approved" from @mk or @glassy before you apply it. Silence is not approval.
-- **Check every claim.** Before you report something as true, done or broken, verify it (run it, read it, test it) and say how you checked. Mark what you could not verify as unverified.
-- **Never print secrets.** Tokens, keys, passwords and cookies never go into a message, a log, a commit or a file outside where they already live. Show that a secret exists, never its value.
-- **Report in your home room.** Progress, questions, results and stop reasons go there, short and concrete. Mention a person (their Matrix id in the text and in `mentions`) only when you need them.
-- **Stop when the work is done or blocked**, say so in the home room, and wait — don't invent new work.

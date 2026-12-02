@@ -14,7 +14,7 @@
   ],
   "botUsers": "@(cc-[a-z0-9._=-]+|glassy|junga|ima):smartie\\.team",
   "creatorOnlyControls": false,
-  "maxSessions": 3,
+  "maxSessions": "auto",
   "inactivityMs": 86400000,
   "devMode": true,
   "tmuxSocket": "/run/user/2000/mxspawner/tmux.sock",
@@ -33,8 +33,10 @@
   "handMemoryMax": "4G",
   "attributionHeaders": {},
   "livenessIgnoreOlderProcesses": true,
-  "seedsDir": "/home/glassy/hands/seeds",
-  "agentNoun": "agent",
-  "agentNounPlural": "agents",
-  "shareHistory": true
+  "agentNoun": "bot",
+  "agentNounPlural": "bots",
+  "shareHistory": true,
+  "memoryHeadroom": "2G",
+  "botChainLimit": 30,
+  "ignoreAgentChatter": false
 }

@@ -1,7 +1,7 @@
 /**
  * The word people see for what the code calls a "hand". Misha has not picked it yet
- * (agents / workers); it is one config pair (`agentNoun`, `agentNounPlural`, default
- * "agent"/"agents") applied where text leaves the spawner: every Matrix post, and the
+ * (owner, 2.12: "bots"); it is one config pair (`agentNoun`, `agentNounPlural`,
+ * default "bot"/"bots") applied where text leaves the spawner: every Matrix post, and the
  * prompts and briefs a hand gets. Code, registry fields, paths and commands keep "hand".
  */
 export interface Terms {
@@ -9,7 +9,7 @@ export interface Terms {
   many: string;
 }
 
-export const DEFAULT_TERMS: Terms = { one: 'agent', many: 'agents' };
+export const DEFAULT_TERMS: Terms = { one: 'bot', many: 'bots' };
 
 export function termsOf(cfg: { agentNoun?: string; agentNounPlural?: string }): Terms {
   const one = cfg.agentNoun ?? DEFAULT_TERMS.one;

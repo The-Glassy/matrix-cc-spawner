@@ -20,13 +20,11 @@ import { prepareWorkDir } from './workdir.js';
 import { ProcessLivenessError, deletionPaths, handStopped, type CheckedDeletionPath, type DeletionPath } from './delete-hand.js';
 import { handIdentityName, handLocalpart, handName, isHandTarget, matrixDisplayName, modelDisplayName } from './names.js';
 import { isAllowed, roomAllowed, type Invoker, type Where } from './auth.js';
-import { briefDigest, composeBrief, seedAllows, seedLabel, SeedError, type Seed, type SeedStore } from './seeds.js';
 import { queueCodex } from './codex.js';
 import { findSession, type ForkSource } from './fork.js';
 import { applyTerms, termsOf } from './terms.js';
 import type { DeviceCreds } from './matrix.js';
 import {
-  buildSpawnCommand,
   EFFORT_DEFAULT,
   PEEK_DEFAULT_LINES,
   USAGE,
@@ -91,16 +89,10 @@ export interface ActionDeps {
   modelSwitcher?: LiveModelSwitcher;
   codexBoundary?: (entry: BotEntry) => Promise<number>;
   codexWake?: { ready(entry: BotEntry): void };
-  /** Seeds (standing roles); without a store, seed commands say they are not configured. */
-  seeds?: SeedStore;
-  /** A room alias or id the spawner is in → the room (a seed's default home). */
-  resolveRoom?: (ref: string) => Promise<{ roomId: string; roomName: string } | undefined>;
   /** Publish and cross-sign a hand's device before it joins (`matrix-mcp e2ee setup --cross-sign`). */
   prepareDevice?: (paths: HandPaths) => Promise<void>;
   /** Share a room's earlier keys with a hand's device (MSC4268, the spawner's matrix-mcp). */
   shareHistory?: (roomId: string, userId: string, deviceId: string) => Promise<{ shared: boolean; sessions?: number; reason?: string }>;
-  /** Deliver a message into a Codex hand's session (reseed); default `codex queue`. */
-  codexQueue?: (entry: BotEntry, text: string) => Promise<void>;
 }
 
 function modelLabel(e: { model: string; effort?: string }): string {
@@ -155,13 +147,7 @@ export class SpawnerActions {
     log(`command from ${inv.invoker.name} (${inv.invoker.userId}): ${JSON.stringify(cmd)}`);
     switch (cmd.kind) {
       case 'spawn':
-        return { content: await this.spawnSeeded(inv, cmd) };
-      case 'seeds':
-        return { content: this.seedsListing() };
-      case 'seed':
-        return { content: this.showSeed(cmd.name) };
-      case 'reseed':
-        return { content: await this.reseed(inv, cmd.target, cmd.seed) };
+        return { content: await this.spawn(inv, cmd) };
       case 'model':
         return { content: await this.model(inv, cmd) };
       case 'rename':
@@ -246,48 +232,7 @@ export class SpawnerActions {
 
   // ── spawn ──
 
-  /** A spawn with `seed=`: the seed's defaults, its allowed spawners, its default home. */
-  private async spawnSeeded(inv: Invocation, cmd: Command & { kind: 'spawn' }): Promise<string> {
-    if (!cmd.seed) return this.spawn(inv, cmd);
-    let seed: Seed;
-    let brief: string;
-    try {
-      seed = this.store().get(cmd.seed);
-      brief = applyTerms(composeBrief(seed, this.store().common()), termsOf(this.d.config));
-    } catch (err) {
-      if (err instanceof SeedError) return `${err.message}; nothing was started.`;
-      throw err;
-    }
-    if (!seedAllows(seed, inv.invoker.userId)) return `Seed \`${seed.name}\` may be spawned only by ${seed.spawners.join(', ')}; nothing was started.`;
-    const model = cmd.model || seed.models[0];
-    if (!model) return `Seed \`${seed.name}\` names no model — say one: \`spawn <model> name=… seed=${seed.name}\`.`;
-    const fromSeed = !cmd.model;
-    const engine = cmd.engine ?? (fromSeed ? seed.engine : undefined);
-    const resolved = buildSpawnCommand(model, cmd.friendly, undefined, engine);
-    if (resolved.kind !== 'spawn') return `${resolved.kind === 'help' ? resolved.error : 'bad model'} (from seed \`${seed.name}\`)`;
-    // The seed's effort when the caller gave none and the model takes it.
-    const seedEffort = seed.effort && !effortError(seed.effort, resolved.model, engine ?? inferEngine(resolved.model)) ? seed.effort : undefined;
-    const effort = cmd.effort ?? seedEffort;
-    if (cmd.effort) {
-      const error = effortError(cmd.effort, resolved.model, engine ?? inferEngine(resolved.model));
-      if (error && cmd.effort !== EFFORT_DEFAULT) return error;
-    }
-    let where = inv.where;
-    if (where.kind === 'dm' && seed.home) {
-      const room = await this.d.resolveRoom?.(seed.home).catch(() => undefined);
-      if (!room) return `Seed \`${seed.name}\`'s home ${seed.home} is not a room I am in — spawn from the room that should be its home.`;
-      if (!roomAllowed(room.roomId, this.d.config)) return `Seed \`${seed.name}\`'s home ${seed.home} is not allow-listed for the spawner.`;
-      where = { kind: 'room', ...room };
-    }
-    return this.spawn({ ...inv, where }, { ...cmd, model: resolved.model, ...(effort ? { effort } : {}), ...(engine ? { engine } : {}) }, { seed, brief });
-  }
-
-  private store(): SeedStore {
-    if (!this.d.seeds) throw new SeedError('seeds are not configured on this spawner');
-    return this.d.seeds;
-  }
-
-  private async spawn(inv: Invocation, cmd: Command & { kind: 'spawn' }, seeded?: { seed: Seed; brief: string }): Promise<string> {
+  private async spawn(inv: Invocation, cmd: Command & { kind: 'spawn' }): Promise<string> {
     const where = inv.where;
     if (where.kind !== 'room') {
       return 'Spawn from the room that should be the hand\'s home — not from a direct chat.';
@@ -414,7 +359,6 @@ export class SpawnerActions {
       lastActivity: now,
       status: 'provisioning',
       seedFile: paths.seed,
-      ...(prior?.seed ? { seed: prior.seed } : {}),
       ...(fork ? { forkedFrom: { engine: fork.engine, id: fork.id } } : {}),
     };
     if (!prior && registry.nameCollision(entry, true)) return 'Name collision with an existing identity — pick another name.';
@@ -468,17 +412,9 @@ export class SpawnerActions {
         }
       }
 
-      // The standing brief: a new seed's, else the one this hand already runs on (kept across revivals).
-      const seedRecord = seeded
-        ? { name: seeded.seed.name, version: seeded.seed.version, source: seeded.seed.source, digest: briefDigest(seeded.brief), appliedAt: new Date().toISOString() }
-        : prior?.seed;
-      const hasBrief = Boolean(seeded) || (Boolean(prior?.seed) && await this.d.host.exists(paths.brief));
       const seedCtx = {
         personaName: displayName, userId: bot.userId, roomName: where.roomName, roomId: where.roomId, realm: this.d.realm,
-        // Codex has no system instructions: its prompt carries the brief's text.
         ...(fork ? { forkedFrom: `${fork.engine === 'codex' ? 'Codex' : 'Claude Code'} session ${fork.id}` } : {}),
-        ...(seedRecord && hasBrief ? { brief: { label: seedLabel(seedRecord), path: paths.brief, ...(engine === 'codex'
-          ? { text: seeded?.brief ?? (await this.d.host.readFrom(paths.brief, 0)).toString('utf8') } : {}) } } : {}),
       };
       let seed = canResume
         ? buildResumePrompt({ ...seedCtx, awaySince: prior?.endReason ? `(${prior.endReason})` : undefined })
@@ -491,7 +427,7 @@ export class SpawnerActions {
         seed = buildCodexPrompt(seedCtx, boundary, canResume);
       }
       if (prior) {
-        for (const path of [paths.matrixConfig, paths.bridgeConfig, paths.seed, paths.brief]) {
+        for (const path of [paths.matrixConfig, paths.bridgeConfig, paths.seed]) {
           savedFiles.set(path, await this.d.host.exists(path) ? await this.d.host.readFrom(path, 0) : undefined);
         }
       }
@@ -512,8 +448,7 @@ export class SpawnerActions {
       }
       const creds = await this.d.provisioner.credentials(bot.userId, recorded, displayName);
       const terms = termsOf(cfg);
-      const handFiles = await writeHandFiles(this.d.host, cfg, shortName, where.roomId, creds, applyTerms(seed, terms), prior?.handDir,
-        seeded?.brief);
+      const handFiles = await writeHandFiles(this.d.host, cfg, shortName, where.roomId, creds, applyTerms(seed, terms), prior?.handDir);
       // Its device is published and cross-signed before it joins (members' clients then share
       // new room keys with it); then it joins, and gets the room's earlier keys (MSC4268).
       await this.d.prepareDevice?.(handFiles);
@@ -556,14 +491,13 @@ export class SpawnerActions {
         spawnedBy: inv.invoker.name,
         roomName: where.roomName,
         roomId: where.roomId,
-        ...(hasBrief && engine === 'claude' ? { briefFile: paths.brief } : {}),
         ...(fork ? { forkFrom: fork.id } : {}),
       });
       if (forkCopy) await this.d.host.exec('rm', ['-f', '--', forkCopy]).catch(() => undefined);
       launchSucceeded = true;
       // A fork's transcript starts with the whole earlier conversation: none of it is news.
       const forkOffset = fork?.engine === 'claude' ? (await this.d.host.size(this.d.watcher.transcriptPath(sessionId, workDir))) ?? 0 : undefined;
-      registry.update(entry, { ...(seedRecord ? { seed: seedRecord } : {}), ...(forkOffset !== undefined ? { transcriptOffset: forkOffset } : {}), codexCatchupThrough, ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}), ...destination, status: 'alive', transcriptOffset: startOffset, lastActivity: new Date().toISOString() });
+      registry.update(entry, { ...(forkOffset !== undefined ? { transcriptOffset: forkOffset } : {}), codexCatchupThrough, ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}), ...destination, status: 'alive', transcriptOffset: startOffset, lastActivity: new Date().toISOString() });
 
       let modelWarning = '';
       if (!result.warning) {
@@ -577,11 +511,11 @@ export class SpawnerActions {
       const label = modelLabel(entry);
       const note = (result.warning ? `\n⚠️ ${result.warning}` : '') + modelWarning + historyNote;
       if (canResume) {
-        return `Revived **${entry.personaName}** (${entry.botUserId}, ${label}${seedRecord ? `, seed ${seedLabel(seedRecord)}` : ''}) in tmux \`${shortName}\` — same identity **and** same conversation; it is catching up on ${home(entry)}.${note}`;
+        return `Revived **${entry.personaName}** (${entry.botUserId}, ${label}) in tmux \`${shortName}\` — same identity **and** same conversation; it is catching up on ${home(entry)}.${note}`;
       }
       const amnesia = lostContext ? `\n⚠️ Its previous conversation is unavailable, so it starts fresh — same Matrix identity, no memory of before.` : '';
       const forked = fork ? `, forked from ${fork.engine === 'codex' ? 'Codex' : 'Claude Code'} session ${fork.id}` : '';
-      return `Spawned **${entry.personaName}** as ${entry.botUserId} (${label}${seedRecord ? `, seed ${seedLabel(seedRecord)}` : ''}${forked}) in tmux \`${shortName}\`, home ${home(entry)} — it should introduce itself shortly.${amnesia}${note}`;
+      return `Spawned **${entry.personaName}** as ${entry.botUserId} (${label}${forked}) in tmux \`${shortName}\`, home ${home(entry)} — it should introduce itself shortly.${amnesia}${note}`;
     } catch (err) {
       console.error(err);
       let rollbackWarning = '';
@@ -753,107 +687,12 @@ export class SpawnerActions {
     return this.modelEntry(inv, entry, { model: option.model, effort: pending.effort });
   }
 
-  // ── seeds ──
-
-  private seedsListing(): string {
-    let listing;
-    try {
-      listing = this.store().list();
-    } catch (err) {
-      if (err instanceof SeedError) return err.message;
-      throw err;
-    }
-    if (!listing.seeds.length && !listing.errors.length) return 'No seeds yet.';
-    const rows = listing.seeds.map((seed) => [
-      `**${listText(seed.name)}** v${listText(seed.version)}`,
-      listText(seed.description),
-      listText([seed.models.join(' + ') || 'model: say one', seed.effort ? `effort ${seed.effort}` : ''].filter(Boolean).join(', ')),
-      listText(seed.spawners.length ? seed.spawners.join(', ') : 'anyone allowed'),
-      seed.source === 'operator' ? 'ours' : 'default',
-    ]);
-    const table = `\n| Seed | What it does | Model | Who may spawn it | Source |\n| --- | --- | --- | --- | --- |\n` +
-      rows.map((r) => `| ${r.join(' | ')} |`).join('\n') + '\n\n';
-    const broken = listing.errors.map((e) => `* ⚠️ ${listText(e.file)} does not load: ${listText(e.error)}`).join('\n');
-    return `${listing.seeds.length} seed(s) — \`seed <name>\` shows one, \`spawn [<model>] name=<n> seed=<seed>\` starts a hand from it:\n${table}${broken}`;
-  }
-
-  private showSeed(name: string): string {
-    try {
-      if (name === 'common' || name === '_common') {
-        return `**Rules every hand gets** (they come first in every brief):\n\n${this.store().common()}`;
-      }
-      const seed = this.store().get(name);
-      const meta = [
-        `version ${seed.version} (${seed.source === 'operator' ? 'ours' : 'default'})`,
-        seed.models.length ? `model ${seed.models.join(' + ')}${seed.models.length > 1 ? ' (a pair: one hand per model)' : ''}` : 'no default model',
-        seed.effort ? `effort ${seed.effort}` : '',
-        seed.engine ? `engine ${seed.engine}` : '',
-        seed.home ? `default home ${seed.home}` : '',
-        seed.spawners.length ? `spawned only by ${seed.spawners.join(', ')}` : 'anyone allowed may spawn it',
-      ].filter(Boolean).join(' · ');
-      return `**${seed.name}** — ${seed.description}\n${meta}\n\n${seed.body}\n\n_Plus the rules every hand gets: \`seed common\`._`;
-    } catch (err) {
-      if (err instanceof SeedError) return err.message;
-      throw err;
-    }
-  }
-
-  /**
-   * Give a running hand a new (or updated) seed. Its brief file is replaced and
-   * the hand is told, by a message into its session, to re-read it and follow
-   * it from now on. Its conversation stays; what it already did under the old
-   * brief is not undone. A Claude hand's launch-time system instructions only
-   * change at its next launch (they point at the same file).
-   */
-  private async reseed(inv: Invocation, target: string, name: string): Promise<string> {
-    const entry = this.d.registry.findAlive(target);
-    if (!entry) return `No running hand matches \`${target}\` — try \`list\`. A stopped hand takes a seed at revival: \`spawn <model> name=<hand> seed=${name}\`.`;
-    if (!this.canControl(inv, entry)) return this.ownerRefusal(entry);
-    let seed: Seed;
-    let brief: string;
-    try {
-      seed = this.store().get(name);
-      brief = applyTerms(composeBrief(seed, this.store().common()), termsOf(this.d.config));
-    } catch (err) {
-      if (err instanceof SeedError) return `${err.message}; nothing was changed.`;
-      throw err;
-    }
-    if (!seedAllows(seed, inv.invoker.userId)) return `Seed \`${seed.name}\` may be given only by ${seed.spawners.join(', ')}; nothing was changed.`;
-    if (entry.pendingQuestion) return `**${entry.personaName}** is blocked on a dialog — answer or dismiss it first; nothing was changed.`;
-    const path = handPaths(this.d.config.handsDir, entry.tmuxSession, entry.handDir).brief;
-    const record = { name: seed.name, version: seed.version, source: seed.source, digest: briefDigest(brief), appliedAt: new Date().toISOString() };
-    const message = `Your standing brief has changed: it is now seed "${seed.name}" v${seed.version} (${seed.description}). ` +
-      `Read ${path} now and follow it from here on; it replaces your earlier brief. Then say in your home room, in one line, what you will do differently.`;
-    const previous = (await this.d.host.exists(path)) ? (await this.d.host.readFrom(path, 0)).toString('utf8') : undefined;
-    await this.d.host.writeFile(path, brief, 0o600);
-    try {
-      if ((entry.engine ?? inferEngine(entry.model)) === 'codex') {
-        if (!entry.sessionId) throw new Error('its Codex session id is unknown');
-        await (this.d.codexQueue ?? ((e, text) => queueCodex(this.d.host, this.d.config, e.sessionId, text)))(entry, message);
-      } else {
-        const own = await this.d.watcher.handPane(entry);
-        await this.d.tmux.sendText(own, message);
-        await new Promise((r) => setTimeout(r, 300));
-        await this.d.tmux.sendKeys(own, 'Enter');
-      }
-    } catch (err) {
-      // Not delivered: the old brief stays, as on disk so in the registry.
-      if (previous === undefined) await this.d.host.exec('rm', ['-f', '--', path]).catch(() => undefined);
-      else await this.d.host.writeFile(path, previous, 0o600).catch(() => undefined);
-      const why = err instanceof HandPaneError ? err.message : (err as Error).message;
-      return `Could not tell **${entry.personaName}** about the new seed (${why}); its brief is unchanged.`;
-    }
-    const was = entry.seed ? ` (was ${seedLabel(entry.seed)})` : '';
-    this.d.registry.update(entry, { seed: record });
-    return `Reseeded **${entry.personaName}** with ${seedLabel(record)}${was}: its brief file is replaced and it was told to re-read it now. Same session, workdir and Matrix user.`;
-  }
-
   private list(): string {
     const alive = this.d.registry.alive();
     if (alive.length === 0) return 'No hands running.';
     const now = Date.now();
     const rows = alive.map(e => [
-      listIdentity(e, this.d.registry), listText(modelLabel(e)), listText(seedLabel(e.seed)), listHome(e),
+      listIdentity(e, this.d.registry), listText(modelLabel(e)), listHome(e),
       listActivity(e.lastActivity, now) + (e.pendingQuestion ? ' · ⏸ blocked on a dialog' : ''),
       listText(String(e.spawnedBy?.username || e.spawnedBy?.userId || 'unknown')),
     ]);
@@ -880,7 +719,7 @@ export class SpawnerActions {
     if (bySize) stopped.sort((a, b) => sizeMap.get(b)!.bytes - sizeMap.get(a)!.bytes);
     const now = Date.now();
     const rows = stopped.map(e => [
-      listIdentity(e, this.d.registry), listText(modelLabel(e)), listText(seedLabel(e.seed)), listHome(e),
+      listIdentity(e, this.d.registry), listText(modelLabel(e)), listHome(e),
       formatWorkdirSize(sizeMap.get(e)!) + (!e.workDir ? ' (shared projectDir)' : ''),
       listActivity(e.lastActivity, now),
       listText(String(e.spawnedBy?.username || e.spawnedBy?.userId || 'unknown')),
