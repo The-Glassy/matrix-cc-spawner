@@ -89,6 +89,8 @@ export interface BotEntry {
   /** …in a window someone had split: the rows that window had before, which
    *  is what it goes back to. */
   paneWindowRows?: number;
+  /** The earlier conversation this hand was forked from (`spawn … from=`). */
+  forkedFrom?: { engine: 'claude' | 'codex'; id: string };
   /** The seed (standing role) the hand runs on; its composed brief is <handDir>/brief.md. */
   seed?: SeedRecord;
   /** A dialog the session is blocked on (posted to the home room). */

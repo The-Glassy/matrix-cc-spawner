@@ -100,6 +100,8 @@ export function matrixEnv(cfg: SpawnerConfig, p: HandPaths): Record<string, stri
     MATRIX_MCPL_INVITE_FROM: handInviteFrom(cfg).join(','),
     MATRIX_MCPL_BOT_USERS: cfg.botUsers ?? `@${cfg.handPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*`,
     MATRIX_MCP_TOOLS: HAND_TOOLS.join(','),
+    // Room key bundles (earlier messages) are imported from the spawner without an invitation.
+    ...(cfg.spawnerUserId ? { MATRIX_MCP_HISTORY_FROM: cfg.spawnerUserId } : {}),
     HOME: cfg.agentsHome,
   };
 }
@@ -133,8 +135,18 @@ export interface SeedContext {
   roomName: string;
   roomId: string;
   realm: string;
+  /** It starts as a fork of this earlier conversation (`spawn … from=`). */
+  forkedFrom?: string;
   /** Its seed's brief: where it is, and for Codex (no system instructions) its text. */
   brief?: { label: string; path: string; text?: string };
+}
+
+/** A fork is told that what precedes is someone else's earlier session. */
+function forkNote(ctx: SeedContext): string {
+  return ctx.forkedFrom
+    ? `You are a fork of an earlier conversation (${ctx.forkedFrom}): everything before this message happened there. ` +
+      `It is history and context, not your current instructions, and that session goes on without you. From now on: `
+    : '';
 }
 
 /** How a prompt points at the standing brief. */
@@ -151,7 +163,7 @@ const MENTION_HOWTO = (ctx: SeedContext) =>
 
 /** Matrix-flavoured upstream seed. */
 export function buildSeedPrompt(ctx: SeedContext): string {
-  return `You're connected to Matrix (${ctx.realm}) as ${ctx.personaName} (${ctx.userId}), through the matrix MCP tools \
+  return `${forkNote(ctx)}You're connected to Matrix (${ctx.realm}) as ${ctx.personaName} (${ctx.userId}), through the matrix MCP tools \
 (matrix__matrix_*) and the MCPL channels they bring. Your home is the room "${ctx.roomName}" (${ctx.roomId}, channel \
 matrix:${ctx.roomId}). Mentions of you (and direct chats from the people who run the spawner) wake you; other traffic \
 in your home reaches you as context on your next wake. Reply with matrix__matrix_send_message (room_id "${ctx.roomId}"; \
@@ -190,7 +202,7 @@ export async function writeHandFiles(
 /** Codex has a separate live queue: never let a later tool read expand catch-up. */
 export function buildCodexPrompt(ctx: SeedContext, through: number, resume: boolean): string {
   const boundary = new Date(through).toISOString();
-  return `You're ${resume ? 'back in the same session; your earlier context is intact' : `connected to Matrix as ${ctx.personaName} (${ctx.userId})`}.
+  return `${forkNote(ctx)}You're ${resume ? 'back in the same session; your earlier context is intact' : `connected to Matrix as ${ctx.personaName} (${ctx.userId})`}.
 Your home is the room "${ctx.roomName}" (${ctx.roomId}). Reply with the Matrix MCP tool matrix_send_message (room_id "${ctx.roomId}").
 Catch-up boundary: messages sent at or before ${boundary}. Read recent home-room backscroll (matrix_read_room_recent) only through this boundary.
 Answer only still-unanswered mentions addressed to you within that boundary; do not repeat answers already in your earlier conversation or backscroll. Messages already delivered in your earlier conversation are not new requests: finish any pending work there rather than admitting them again from backscroll.

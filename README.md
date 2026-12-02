@@ -35,6 +35,28 @@ exactly one hand is blocked on a dialog, `@CC Spawner 2` / `yes` / `esc` answers
 
 `list` is a Markdown table (Element renders it); homes are room links.
 
+## Encryption: agents read the room's earlier messages
+
+Rooms are end-to-end encrypted. A new agent gets the room's earlier keys the way Element does it (MSC4268, shipped
+by Element / matrix-rust-sdk 0.17 in May 2026): its device is published and cross-signed before it joins, then the
+spawner's device sends it an encrypted key bundle — only while the room's history is shared ("Members (full
+history)"), only keys whose senders shared history, only to the device the spawner created. Agents also accept a
+bundle from whoever invited them (within 24 h), so Misha inviting an agent from Element works too. Details, what
+Element ships, and test evidence: [docs/ENCRYPTION.md](docs/ENCRYPTION.md).
+
+## The word people see
+
+The code calls them "hands"; people see **agents** (`agentNoun`/`agentNounPlural` in the config, one change
+renames every post, prompt and brief).
+
+## Forks: `spawn … from=`
+
+`spawn <model> name=<n> from=<session id | .jsonl path>` starts a new agent as a fork of an earlier Claude Code
+(`--resume <id> --fork-session --session-id <new>`) or Codex (`codex fork <id>`) conversation, e.g. one of the
+user's own job sessions. The original is not touched. Sources are looked up only in the session directories
+(`forkRoots`: `~/.claude/projects`, the agents' Claude config dir, `~/.codex/sessions`); a path elsewhere, or a
+symlink out, is refused; the engine must match.
+
 ## Seeds (standing roles)
 
 A hand can start from a **seed**: a versioned Markdown file with front matter that gives it a standing role.
@@ -151,6 +173,9 @@ See [deploy/config.example.json](deploy/config.example.json). The appservice fil
 | `bridgePluginDir`, `bridgePlugin` | the bridge for `--plugin-dir` (id `mcpl-bridge@inline`) |
 | `claudeConfigDir`, `agentsEnvFile`, `handMemoryMax`, `maxSessions` | see above |
 | `seedsDir` | our seeds (override the repo's by name; `_common.md` there adds rules) |
+| `shareHistory` | share earlier room keys with a new agent (default true) |
+| `agentNoun`, `agentNounPlural` | the word people see (default agent/agents) |
+| `forkRoots` | where `from=` may find sessions |
 | `livenessIgnoreOlderProcesses` | `list stopped`/`delete` check that nothing of the hand still runs and refuse when any process of the agents user is unreadable (upstream). On a host where hands share their uid with the user's own non-dumpable daemons (systemd --user, ssh-agent, gpg-agent) that is always; with `true`, an unreadable process that started before the hand's first launch — it cannot descend from the hand — no longer blocks. Default `false` |
 
 Run as a systemd user unit next to the hands' tmux server ([deploy/](deploy/)):

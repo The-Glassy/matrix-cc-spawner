@@ -9,6 +9,7 @@
  */
 import type { Where } from './auth.js';
 import type { BotEntry } from './registry.js';
+import { applyTerms, DEFAULT_TERMS, type Terms } from './terms.js';
 
 const log = (msg: string) => console.log(`${new Date().toISOString()} [notify] ${msg}`);
 
@@ -65,11 +66,15 @@ export function mentionedIds(text: string): string[] {
 }
 
 export class MatrixNotifier implements Notifier {
-  constructor(private readonly matrix: MatrixSender) {}
+  constructor(
+    private readonly matrix: MatrixSender,
+    /** The word people see for a hand (terms.ts); every post goes through it. */
+    private readonly terms: Terms = DEFAULT_TERMS,
+  ) {}
 
   private async post(roomId: string, content: string, threadId?: string, mentions?: string[]): Promise<number | undefined> {
     let first: number | undefined;
-    for (const chunk of splitContent(content)) {
+    for (const chunk of splitContent(applyTerms(content, this.terms))) {
       try {
         // Intentional mentions only: an empty list tells every client (and every
         // hand's matrix-mcp) that nobody is addressed — a hand's name in a notice

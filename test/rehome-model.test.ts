@@ -460,7 +460,9 @@ for (const stage of ['prepare', 'boundary', 'credentials', 'bridge', 'seed', 'la
     assert.equal(failed.status, 'failed');
     assert.equal(failed.roomId, '!old:test');
     assert.deepEqual(files.map(p => readFileSync(p, 'utf8')), originals);
-    assert.deepEqual(f.subscriptions, [[A, home.roomId], [A, elsewhere.roomId]]);
+    // The hand joins the new room only after its files and device are ready: a failure
+    // before that leaves it out of the new room; a failed launch does not.
+    assert.deepEqual(f.subscriptions, stage === 'launch' ? [[A, home.roomId], [A, elsewhere.roomId]] : [[A, home.roomId]]);
     undo.forEach(fn => fn()); f.state.failLaunch = false;
     if (codex) f.state.panes = ['Ask Codex to do anything'];
     assert.match((await f.run(`spawn ${model} name=scout`, home, 2)).content, /Revived/);

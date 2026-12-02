@@ -16,14 +16,16 @@ export function codexArgs(cfg: SpawnerConfig, req: LaunchRequest): string[] {
   // as a Claude hand's, tools only; the spawner's wake queue delivers mentions.
   const transport = { command: cfg.matrixMcpBin, args: ['serve'], env: matrixEnv(cfg, p) };
   const env = { ...transport.env, HOME: cfg.agentsHome };
-  const args = req.resume && req.sessionId ? ['resume'] : [];
+  // A fork starts a new session from an earlier one (`codex fork <id>`); a revival resumes its own.
+  const args = req.forkFrom ? ['fork'] : req.resume && req.sessionId ? ['resume'] : [];
   args.push('--dangerously-bypass-approvals-and-sandbox', `--model=${req.model}`);
   if (req.effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(req.effort)}`);
   args.push('-c', `mcp_servers.matrix.command=${JSON.stringify(transport.command)}`,
     '-c', `mcp_servers.matrix.args=${JSON.stringify(transport.args)}`,
     '-c', `mcp_servers.matrix.env={${Object.entries(env).map(([k,v]) => `${k}=${JSON.stringify(v)}`).join(',')}}`);
   args.push('--');
-  if (req.resume && req.sessionId) args.push(req.sessionId);
+  if (req.forkFrom) args.push(req.forkFrom);
+  else if (req.resume && req.sessionId) args.push(req.sessionId);
   return args;
 }
 
@@ -68,8 +70,10 @@ export function discoverRollout(root: string, since: number, cwd: string): strin
   return ids.size === 1 ? [...ids][0] : undefined;
 }
 
-export function codexScreen(pane: string): 'login' | 'trust' | 'deprecated' | 'enter' | 'ready' | 'unknown' {
+export function codexScreen(pane: string): 'login' | 'trust' | 'deprecated' | 'enter' | 'fork-dir' | 'ready' | 'unknown' {
   if (/Sign in with ChatGPT|codex login/i.test(pane)) return 'login';
+  // `codex fork` from another directory asks which one to work in: the hand's own (current).
+  if (/Use session directory/i.test(pane) && /Use current directory/i.test(pane)) return 'fork-dir';
   if (/trust.*(?:directory|folder)|Do you trust|Is this a project you created or one you trust/i.test(pane)) return 'trust';
   if (/Use existing model/i.test(pane)) return 'deprecated';
   if (/Press enter to continue/i.test(pane)) return 'enter';
@@ -90,6 +94,7 @@ export class CodexLauncher {
       if (screen === 'ready') { ready = true; break; }
       if (screen === 'deprecated') await this.tmux.sendKeys(req.tmuxSession, 'Down', 'Enter');
       if (screen === 'trust' || screen === 'enter') await this.tmux.sendKeys(req.tmuxSession, 'Enter');
+      if (screen === 'fork-dir') await this.tmux.sendKeys(req.tmuxSession, 'Down', 'Enter');
       await sleep(2000);
     }
     if (!ready) throw new Error('Codex startup timed out after 90 seconds.');

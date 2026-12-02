@@ -108,6 +108,17 @@ export interface SpawnerConfig {
   livenessIgnoreOlderProcesses?: boolean;
   /** Our seeds (standing roles), overriding the repo's seeds/ by name; an `_common.md` here adds rules to every brief. */
   seedsDir?: string;
+  /** Share a room's earlier messages with a hand that joins it (MSC4268 key bundle, sent by
+   *  the spawner's own device; only while the room's history is shared). Default true. */
+  shareHistory?: boolean;
+  /** The word people see for a hand (default "agent"; plural default "agents"): one change renames it everywhere it is shown. */
+  agentNoun?: string;
+  agentNounPlural?: string;
+  /** Where `spawn … from=` may find sessions (default: ~/.claude/projects, the hands'
+   *  claudeConfigDir/projects, ~/.codex/sessions of the agents user). */
+  forkRoots?: { claude?: string[]; codex?: string[] };
+  /** Set at start-up from the appservice file: the spawner's own Matrix id (not configured). */
+  spawnerUserId?: string;
   /** Per-hand memory cap: each hand runs in its own systemd user scope with
    *  this MemoryMax (e.g. "4G"). Empty ⇒ no scope. */
   handMemoryMax?: string;

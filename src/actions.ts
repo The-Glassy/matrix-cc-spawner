@@ -15,13 +15,15 @@ import { PREPARE_HANDDIR_JS } from './directory-owner.js';
 import { CodexLauncher, inferEngine } from './codex.js';
 import { isPlausibleMessageTime } from './activity-time.js';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { prepareWorkDir } from './workdir.js';
 import { ProcessLivenessError, deletionPaths, handStopped, type CheckedDeletionPath, type DeletionPath } from './delete-hand.js';
 import { handIdentityName, handLocalpart, handName, isHandTarget, matrixDisplayName, modelDisplayName } from './names.js';
 import { isAllowed, roomAllowed, type Invoker, type Where } from './auth.js';
 import { briefDigest, composeBrief, seedAllows, seedLabel, SeedError, type Seed, type SeedStore } from './seeds.js';
 import { queueCodex } from './codex.js';
+import { findSession, type ForkSource } from './fork.js';
+import { applyTerms, termsOf } from './terms.js';
 import type { DeviceCreds } from './matrix.js';
 import {
   buildSpawnCommand,
@@ -36,7 +38,7 @@ import {
   type Command,
 } from './commands.js';
 import type { SpawnerConfig } from './config.js';
-import { buildCodexPrompt, buildResumePrompt, buildSeedPrompt, writeHandFiles, handPaths } from './handfiles.js';
+import { buildCodexPrompt, buildResumePrompt, buildSeedPrompt, writeHandFiles, handPaths, type HandPaths } from './handfiles.js';
 import type { AgentHost } from './host.js';
 import type { ClaudeLauncher } from './launcher.js';
 import type { Notifier } from './notifier.js';
@@ -93,6 +95,10 @@ export interface ActionDeps {
   seeds?: SeedStore;
   /** A room alias or id the spawner is in → the room (a seed's default home). */
   resolveRoom?: (ref: string) => Promise<{ roomId: string; roomName: string } | undefined>;
+  /** Publish and cross-sign a hand's device before it joins (`matrix-mcp e2ee setup --cross-sign`). */
+  prepareDevice?: (paths: HandPaths) => Promise<void>;
+  /** Share a room's earlier keys with a hand's device (MSC4268, the spawner's matrix-mcp). */
+  shareHistory?: (roomId: string, userId: string, deviceId: string) => Promise<{ shared: boolean; sessions?: number; reason?: string }>;
   /** Deliver a message into a Codex hand's session (reseed); default `codex queue`. */
   codexQueue?: (entry: BotEntry, text: string) => Promise<void>;
 }
@@ -247,7 +253,7 @@ export class SpawnerActions {
     let brief: string;
     try {
       seed = this.store().get(cmd.seed);
-      brief = composeBrief(seed, this.store().common());
+      brief = applyTerms(composeBrief(seed, this.store().common()), termsOf(this.d.config));
     } catch (err) {
       if (err instanceof SeedError) return `${err.message}; nothing was started.`;
       throw err;
@@ -338,6 +344,19 @@ export class SpawnerActions {
     // Legacy entries may store a raw short name (`fable-5-2`): reviving onto
     // its resolved id is a repair, not a model change.
     const modelChange = prior && resolveModel(prior.model) !== cmd.model;
+    // from=: a new hand that starts as a fork of an earlier conversation (fork.ts).
+    let fork: ForkSource | undefined;
+    if (cmd.from) {
+      if (prior) return `\`${cmd.friendly}\` is an existing hand; from= starts a new one — pick another name. Nothing was started.`;
+      try {
+        fork = await findSession(this.d.host, cfg, cmd.from);
+      } catch (err) {
+        return `Cannot fork from \`${cmd.from}\`: ${(err as Error).message}; nothing was started.`;
+      }
+      if (fork.engine !== engine) {
+        return `\`${cmd.from}\` is a ${fork.engine === 'codex' ? 'Codex' : 'Claude Code'} session — fork it with a ${fork.engine === 'codex' ? 'gpt-* model (or engine=codex)' : 'Claude model'}. Nothing was started.`;
+      }
+    }
     if (prior && (prior.engine ?? inferEngine(prior.model)) !== engine) {
       return 'Cannot change engine: Claude and Codex sessions are incompatible. Spawn a new hand with a different name instead.';
     }
@@ -396,6 +415,7 @@ export class SpawnerActions {
       status: 'provisioning',
       seedFile: paths.seed,
       ...(prior?.seed ? { seed: prior.seed } : {}),
+      ...(fork ? { forkedFrom: { engine: fork.engine, id: fork.id } } : {}),
     };
     if (!prior && registry.nameCollision(entry, true)) return 'Name collision with an existing identity — pick another name.';
     registry.add(entry);
@@ -416,7 +436,6 @@ export class SpawnerActions {
         ...(!prior?.botUserId && created ? { spawnedBy: { userId: inv.invoker.userId, username: inv.invoker.name } } : {}),
       });
       if (!created && !prior) log(`${personaName}: reusing an existing Matrix user ${bot.userId} with no registry history`);
-      await this.d.provisioner.subscribe(bot.userId, where.roomId);
       if (workDir) {
         // A failed retry may not have reached preparation. Recover only this
         // hand's same-path attestation; prepareWorkDir rechecks its identity.
@@ -457,6 +476,7 @@ export class SpawnerActions {
       const seedCtx = {
         personaName: displayName, userId: bot.userId, roomName: where.roomName, roomId: where.roomId, realm: this.d.realm,
         // Codex has no system instructions: its prompt carries the brief's text.
+        ...(fork ? { forkedFrom: `${fork.engine === 'codex' ? 'Codex' : 'Claude Code'} session ${fork.id}` } : {}),
         ...(seedRecord && hasBrief ? { brief: { label: seedLabel(seedRecord), path: paths.brief, ...(engine === 'codex'
           ? { text: seeded?.brief ?? (await this.d.host.readFrom(paths.brief, 0)).toString('utf8') } : {}) } } : {}),
       };
@@ -491,11 +511,35 @@ export class SpawnerActions {
         }
       }
       const creds = await this.d.provisioner.credentials(bot.userId, recorded, displayName);
-      await writeHandFiles(this.d.host, cfg, shortName, where.roomId, creds, seed, prior?.handDir, seeded?.brief);
+      const terms = termsOf(cfg);
+      const handFiles = await writeHandFiles(this.d.host, cfg, shortName, where.roomId, creds, applyTerms(seed, terms), prior?.handDir,
+        seeded?.brief);
+      // Its device is published and cross-signed before it joins (members' clients then share
+      // new room keys with it); then it joins, and gets the room's earlier keys (MSC4268).
+      await this.d.prepareDevice?.(handFiles);
+      await this.d.provisioner.subscribe(bot.userId, where.roomId);
+      let historyNote = '';
+      if (this.d.shareHistory && cfg.shareHistory !== false) {
+        const shared = await this.d.shareHistory(where.roomId, bot.userId, creds.device_id).catch((err: Error): { shared: boolean; sessions?: number; reason?: string } => ({ shared: false, reason: err.message }));
+        historyNote = shared.shared
+          ? `\nEarlier messages: ${shared.sessions ?? 0} room key(s) shared with it.`
+          : `\n⚠️ Earlier messages not shared: ${shared.reason ?? 'unknown reason'}.`;
+      }
 
       const handDirIdentity = handDirCreated.trim() ? JSON.parse(handDirCreated) ?? undefined : undefined;
       registry.update(entry, { handDirReady: Boolean(handDirIdentity), handDirIdentity });
 
+      // Claude resumes a session only from its own config dir: the source goes into the hand's
+      // project directory first (a copy; the fork writes its own transcript, and the copy goes).
+      let forkCopy: string | undefined;
+      if (fork?.engine === 'claude') {
+        const dest = this.d.watcher.transcriptPath(fork.id, workDir);
+        if (dest !== fork.path) {
+          await this.d.host.mkdirp(dirname(dest));
+          await this.d.host.exec('cp', ['--no-clobber', '--', fork.path, dest]);
+          forkCopy = dest;
+        }
+      }
       const startOffset = canResume && engine !== 'codex' ? (await this.d.host.size(this.d.watcher.transcriptPath(sessionId, workDir))) ?? 0 : 0;
       launched = true;
       const launcher = engine === 'codex' ? new CodexLauncher(cfg, tmux, this.d.host) : this.d.launcher;
@@ -513,9 +557,13 @@ export class SpawnerActions {
         roomName: where.roomName,
         roomId: where.roomId,
         ...(hasBrief && engine === 'claude' ? { briefFile: paths.brief } : {}),
+        ...(fork ? { forkFrom: fork.id } : {}),
       });
+      if (forkCopy) await this.d.host.exec('rm', ['-f', '--', forkCopy]).catch(() => undefined);
       launchSucceeded = true;
-      registry.update(entry, { ...(seedRecord ? { seed: seedRecord } : {}), codexCatchupThrough, ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}), ...destination, status: 'alive', transcriptOffset: startOffset, lastActivity: new Date().toISOString() });
+      // A fork's transcript starts with the whole earlier conversation: none of it is news.
+      const forkOffset = fork?.engine === 'claude' ? (await this.d.host.size(this.d.watcher.transcriptPath(sessionId, workDir))) ?? 0 : undefined;
+      registry.update(entry, { ...(seedRecord ? { seed: seedRecord } : {}), ...(forkOffset !== undefined ? { transcriptOffset: forkOffset } : {}), codexCatchupThrough, ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}), ...destination, status: 'alive', transcriptOffset: startOffset, lastActivity: new Date().toISOString() });
 
       let modelWarning = '';
       if (!result.warning) {
@@ -527,12 +575,13 @@ export class SpawnerActions {
       this.d.codexWake?.ready(entry);
 
       const label = modelLabel(entry);
-      const note = (result.warning ? `\n⚠️ ${result.warning}` : '') + modelWarning;
+      const note = (result.warning ? `\n⚠️ ${result.warning}` : '') + modelWarning + historyNote;
       if (canResume) {
         return `Revived **${entry.personaName}** (${entry.botUserId}, ${label}${seedRecord ? `, seed ${seedLabel(seedRecord)}` : ''}) in tmux \`${shortName}\` — same identity **and** same conversation; it is catching up on ${home(entry)}.${note}`;
       }
       const amnesia = lostContext ? `\n⚠️ Its previous conversation is unavailable, so it starts fresh — same Matrix identity, no memory of before.` : '';
-      return `Spawned **${entry.personaName}** as ${entry.botUserId} (${label}${seedRecord ? `, seed ${seedLabel(seedRecord)}` : ''}) in tmux \`${shortName}\`, home ${home(entry)} — it should introduce itself shortly.${amnesia}${note}`;
+      const forked = fork ? `, forked from ${fork.engine === 'codex' ? 'Codex' : 'Claude Code'} session ${fork.id}` : '';
+      return `Spawned **${entry.personaName}** as ${entry.botUserId} (${label}${seedRecord ? `, seed ${seedLabel(seedRecord)}` : ''}${forked}) in tmux \`${shortName}\`, home ${home(entry)} — it should introduce itself shortly.${amnesia}${note}`;
     } catch (err) {
       console.error(err);
       let rollbackWarning = '';
@@ -764,7 +813,7 @@ export class SpawnerActions {
     let brief: string;
     try {
       seed = this.store().get(name);
-      brief = composeBrief(seed, this.store().common());
+      brief = applyTerms(composeBrief(seed, this.store().common()), termsOf(this.d.config));
     } catch (err) {
       if (err instanceof SeedError) return `${err.message}; nothing was changed.`;
       throw err;

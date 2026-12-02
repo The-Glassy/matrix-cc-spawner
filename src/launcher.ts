@@ -32,6 +32,8 @@ export interface LaunchRequest {
   roomId: string;
   /** The seed's standing brief, appended to Claude Code's system prompt. */
   briefFile?: string;
+  /** Start as a fork of this earlier session (Claude: --resume <it> --fork-session; Codex: fork <it>). */
+  forkFrom?: string;
 }
 
 /** A unique, valid unit name for a hand's scope. */
@@ -86,7 +88,9 @@ export function buildCommand(cfg: SpawnerConfig, req: LaunchRequest): string {
     ...(cfg.bridgePluginDir ? [`--plugin-dir ${shq(cfg.bridgePluginDir)}`] : []),
     `--dangerously-load-development-channels ${shq(`plugin:${cfg.bridgePlugin}`)}`,
     // --resume reuses the id (no --fork-session): one hand, one transcript.
-    req.resume ? `--resume ${shq(req.sessionId)}` : `--session-id ${shq(req.sessionId)}`,
+    req.forkFrom
+      ? `--resume ${shq(req.forkFrom)} --fork-session --session-id ${shq(req.sessionId)}`
+      : req.resume ? `--resume ${shq(req.sessionId)}` : `--session-id ${shq(req.sessionId)}`,
     `--model ${shq(req.model)}`,
     ...(req.briefFile ? [`--append-system-prompt-file ${shq(req.briefFile)}`] : []),
     // Effort is not restored by --resume, so it is passed on every launch.

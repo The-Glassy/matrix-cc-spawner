@@ -17,7 +17,7 @@
  *   help
  */
 export type Command =
-  | { kind: 'spawn'; model: string; friendly?: string; effort?: string; engine?: 'claude' | 'codex'; seed?: string }
+  | { kind: 'spawn'; model: string; friendly?: string; effort?: string; engine?: 'claude' | 'codex'; seed?: string; from?: string }
   | { kind: 'seeds' }
   | { kind: 'seed'; name: string }
   | { kind: 'reseed'; target: string; seed: string }
@@ -128,6 +128,7 @@ export const USAGE = [
   '`list stopped [mine|by=<@user:server>|by=unknown] [by size]` — filter by recorded creator; show bounded apparent work-dir sizes in MB (GB at 1,000 MB), largest measured first with by size; partial/unknown sizes are labelled.',
   '`delete <hand> [confirm]` — creator/owner only, regardless of creatorOnlyControls; stopped hands only. Without confirm, preview registry entries, hand dir, workDir and the Matrix user\'s retirement; confirm permanently removes them (only users the spawner created are retired: they leave their rooms and every device is logged out). Replies here.',
   '`spawn [<model>] name=<n> seed=<seed>` — start the hand from a seed (a standing role: the common rules + its brief); model and effort default to the seed\'s',
+  '`spawn <model> name=<n> from=<session id | .jsonl path>` — a new hand that starts as a fork of an earlier Claude Code or Codex conversation (it keeps that history; the original is not touched)',
   '`seeds` — the seeds, one line each; `seed <name>` — show one (`seed common`: the rules every hand gets)',
   '`reseed <hand> <seed>` — give a running hand a new or updated seed: its brief file is replaced and the hand is told by a message to re-read it and follow it from then on (its conversation stays)',
   '`stop <name>` — stop a hand (identity and conversation are kept; `spawn` the same name revives it, optionally with a new home/model)',
@@ -335,6 +336,7 @@ export function parseCommand(body: string): Command {
       let effort: string | undefined;
       let engine: 'claude' | 'codex' | undefined;
       let seed: string | undefined;
+      let from: string | undefined;
       for (const tok of tokens.slice(1)) {
         const kv = tok.match(/^([a-z]+)=(.*)$/);
         if (kv) {
@@ -346,6 +348,13 @@ export function parseCommand(body: string): Command {
           else if (key === 'name') friendly = value;
           else if (key === 'effort') effort = value.toLowerCase();
           else if (key === 'model') model = value;
+          else if (key === 'from') {
+            // A session id (UUID) or an absolute .jsonl path; actions check where it is.
+            if (!/^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\/[A-Za-z0-9._\/-]+\.jsonl)$/i.test(value)) {
+              return { kind: 'help', error: 'from= takes a session id or an absolute .jsonl path' };
+            }
+            from = value;
+          }
           else if (key === 'seed') {
             if (!/^[a-z0-9][a-z0-9-]{0,31}$/i.test(value)) return { kind: 'help', error: `bad seed name \`${value}\`` };
             seed = value.toLowerCase();
@@ -362,11 +371,11 @@ export function parseCommand(body: string): Command {
         if (friendly !== undefined && !/^(?:[A-Za-z0-9-]+|hand:[A-Za-z0-9%_.~-]+)$/i.test(friendly)) {
           return { kind: 'help', error: `bad name \`${friendly}\` — use 1-24 chars of [A-Za-z0-9-], or a listed hand target` };
         }
-        return { kind: 'spawn', model: '', friendly, effort, seed, ...(engine ? { engine } : {}) };
+        return { kind: 'spawn', model: '', friendly, effort, seed, ...(engine ? { engine } : {}), ...(from ? { from } : {}) };
       }
       const command = buildSpawnCommand(model, friendly, effort, engine);
       if (command.kind !== 'spawn') return command;
-      return { ...command, ...(engine ? { engine } : {}), ...(seed ? { seed } : {}) };
+      return { ...command, ...(engine ? { engine } : {}), ...(seed ? { seed } : {}), ...(from ? { from } : {}) };
     }
     case 'seeds':
       return extra(1) ?? { kind: 'seeds' };

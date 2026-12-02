@@ -25,6 +25,7 @@ import { Provisioner } from './provision.js';
 import { Reaper } from './reaper.js';
 import { Registry } from './registry.js';
 import { defaultSeedsDir, SeedStore } from './seeds.js';
+import { termsOf } from './terms.js';
 import { Tmux } from './tmux.js';
 import { TranscriptWatcher } from './transcript-watch.js';
 
@@ -62,6 +63,8 @@ function acquireLock(path: string): () => void {
   throw new Error(`could not take the lock ${path}`);
 }
 
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /** The spawner's own user and device: created/logged in with the appservice token, kept in the state dir. */
 export async function spawnerDevice(api: MatrixApi, cfg: SpawnerConfig, path: string): Promise<DeviceCreds> {
   const userId = api.userId(cfg.spawnerLocalpart);
@@ -92,7 +95,9 @@ export function spawnerChild(cfg: SpawnerConfig, stateDir: string): McplChildSpe
       MATRIX_MCPL_STATE_DIR: join(stateDir, 'spawner-listener'),
       MATRIX_MCPL_INVITE_FROM: handInviteFrom({ allowedUsers: cfg.allowedUsers, allowedResidents: cfg.allowedResidents }).join(','),
       MATRIX_MCPL_RAW_CONTENT: '1',
-      MATRIX_MCP_TOOLS: 'matrix_whoami,matrix_send_message,matrix_create_dm,matrix_get_room_info',
+      MATRIX_MCP_TOOLS: 'matrix_whoami,matrix_send_message,matrix_create_dm,matrix_get_room_info,matrix_share_room_history',
+      // Earlier room keys go only to users of the hands' namespace (MSC4268 bundles).
+      ...(cfg.spawnerUserId ? { MATRIX_MCP_SHARE_HISTORY_TO: `@${escapeRe(cfg.handPrefix)}.*:${escapeRe(cfg.spawnerUserId.slice(cfg.spawnerUserId.indexOf(':') + 1))}` } : {}),
       ...(cfg.botUsers ? { MATRIX_MCPL_BOT_USERS: cfg.botUsers } : {}),
     },
   };
@@ -106,6 +111,7 @@ async function main(): Promise<void> {
   const api = new MatrixApi(loadAppservice(config.appserviceFile));
   const me = await spawnerDevice(api, config, join(STATE_DIR, 'spawner-matrix.json'));
   log(`spawner user ${me.user_id}, device ${me.device_id}`);
+  config.spawnerUserId = me.user_id;
 
   const registry = new Registry(REGISTRY_PATH);
   registry.load();
@@ -134,7 +140,7 @@ async function main(): Promise<void> {
       return r.room_id;
     },
   };
-  const notifier = new MatrixNotifier(sender);
+  const notifier = new MatrixNotifier(sender, termsOf(config));
   const watcher = new TranscriptWatcher(
     registry,
     host,
@@ -157,6 +163,14 @@ async function main(): Promise<void> {
     watcher,
     realm: api.serverName,
     codexWake,
+    prepareDevice: async (p) => {
+      await host.exec('env', [`HOME=${config.agentsHome}`, `MATRIX_MCP_CONFIG=${p.matrixConfig}`, `MATRIX_MCP_DATA_DIR=${p.storeDir}`,
+        `MATRIX_MCP_HISTORY_FROM=${me.user_id}`, config.matrixMcpBin, 'e2ee', 'setup', '--cross-sign']);
+    },
+    shareHistory: async (roomId, userId, deviceId) => {
+      const r = await link.callTool('matrix_share_room_history', { room_id: roomId, user_id: userId, device_ids: [deviceId] });
+      return { shared: r.shared === true, sessions: typeof r.sessions === 'number' ? r.sessions : undefined, reason: typeof r.reason === 'string' ? r.reason : undefined };
+    },
     seeds: new SeedStore(defaultSeedsDir(), config.seedsDir),
     resolveRoom: async (ref) => {
       const roomId = ref.startsWith('#')

@@ -33,5 +33,8 @@
   "handMemoryMax": "4G",
   "attributionHeaders": {},
   "livenessIgnoreOlderProcesses": true,
-  "seedsDir": "/home/glassy/hands/seeds"
+  "seedsDir": "/home/glassy/hands/seeds",
+  "agentNoun": "agent",
+  "agentNounPlural": "agents",
+  "shareHistory": true
 }
