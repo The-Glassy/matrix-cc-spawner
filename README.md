@@ -93,7 +93,7 @@ symlink out, is refused; the engine must match.
 - **Reaper**: a hand with no message in Matrix for `inactivityMs` (default 24 h; checked against
   the server before acting) is stopped; its identity and conversation are kept.
 - **Memory**: each hand runs in its own systemd user scope with `MemoryMax=handMemoryMax`
-  (default 4G); `maxSessions` (default 4) caps running hands.
+  (default 4G); `maxSessions` (default `"auto"`, see above) caps running hands.
 
 ## How it is wired
 
@@ -142,9 +142,10 @@ See [deploy/config.example.json](deploy/config.example.json). The appservice fil
 | `handPrefix`, `spawnerLocalpart` | the appservice namespace and the spawner's user in it |
 | `matrixMcpBin` | `matrix-mcp` (≥ the commit with `MATRIX_MCPL_RAW_CONTENT` and `MATRIX_MCP_TOOLS`) |
 | `bridgePluginDir`, `bridgePlugin` | the bridge for `--plugin-dir` (id `mcpl-bridge@inline`) |
-| `claudeConfigDir`, `agentsEnvFile`, `handMemoryMax`, `maxSessions` | see above |
+| `claudeConfigDir`, `agentsEnvFile`, `handMemoryMax`, `maxSessions`, `memoryHeadroom` | see above |
+| `botChainLimit`, `ignoreAgentChatter` | bot-to-bot cap (default 30; 0 = none) and the upstream loop guard (default off) |
 | `shareHistory` | share earlier room keys with a new agent (default true) |
-| `agentNoun`, `agentNounPlural` | the word people see (default agent/agents) |
+| `agentNoun`, `agentNounPlural` | the word people see (default bot/bots) |
 | `forkRoots` | where `from=` may find sessions |
 | `livenessIgnoreOlderProcesses` | `list stopped`/`delete` check that nothing of the hand still runs and refuse when any process of the agents user is unreadable (upstream). On a host where hands share their uid with the user's own non-dumpable daemons (systemd --user, ssh-agent, gpg-agent) that is always; with `true`, an unreadable process that started before the hand's first launch — it cannot descend from the hand — no longer blocks. Default `false` |
 
