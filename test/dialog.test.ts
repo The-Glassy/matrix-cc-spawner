@@ -84,8 +84,9 @@ class Posts implements Notifier {
   async dm() {}
 }
 
-const home: Where = { kind: 'stream', streamName: 'cc-hands', streamId: 7, topic: 'release' };
-const tester: Invoker = { userId: 1, name: 'Tester', kind: 'user' };
+const home: Where = { kind: 'room', roomId: '!home:test', roomName: 'cc-hands' };
+const tester: Invoker = { userId: '@tester:test', name: 'Tester', kind: 'user' };
+const OWNER = '@owner:test';
 
 /** A pane with a size: what it shows depends on how tall it is, as a TUI's
  *  redraw after a resize would have it. */
@@ -124,15 +125,16 @@ const callResult = (id: string) => JSON.stringify({ type: 'user', message: { rol
 const COUNTDOWN_CALLS = `${countdownCall('toolu_c0')}\n${countdownCall('toolu_c1', 'other-build')}\n`;
 
 /** `again`: the spawner started anew over what an earlier one (`again`) left —
- *  its registry file read back, the same terminal and topic, a new watcher. */
+ *  its registry file read back, the same terminal and room, a new watcher. */
 function setup(tmux: ScriptedTmux = new ScriptedTmux(), fit?: PaneFit, again?: { dir: string; posts: Posts }) {
   const dir = again?.dir ?? tmp();
-  const cfg = testConfig(dir, { allowedUsers: [1, 9], creatorOnlyControls: true, ownerUserId: 9 });
+  // Every room the spawner is in (another room stands in for upstream's other topic).
+  const cfg = testConfig(dir, { allowedRooms: ['*'], allowedUsers: ['@tester:test', OWNER], creatorOnlyControls: true, ownerUserId: OWNER });
   const registry = new Registry(join(dir, 'r.json'));
   const fresh: BotEntry = {
-    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: 100, botEmail: 'b@x', tmuxSession: 'cc-opus-5-5-scout',
-    streamName: 'cc-hands', streamId: 7, topic: 'release', handDir: '/x', model: 'claude-opus-5-5', sessionId: 's',
-    spawnedBy: { userId: 1, username: 'Tester' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(),
+    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: '@cc-opus-5-5-scout:test', tmuxSession: 'cc-opus-5-5-scout',
+    roomName: 'cc-hands', roomId: '!home:test', handDir: '/x', model: 'claude-opus-5-5', sessionId: 's',
+    spawnedBy: { userId: '@tester:test', username: 'Tester' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(),
     status: 'alive', seedFile: '/x/seed', transcriptOffset: 0,
   };
   if (again) registry.load();
@@ -144,7 +146,7 @@ function setup(tmux: ScriptedTmux = new ScriptedTmux(), fit?: PaneFit, again?: {
   const watcher = new TranscriptWatcher(registry, host, tmux as unknown as Tmux, posts, { agentsHome: dir, projectDir: dir }, () => 'CC Spawner', fit);
   const actions = new SpawnerActions({
     config: cfg, registry, host: new LocalHost(), tmux: tmux as unknown as Tmux, provisioner: {} as Provisioner,
-    launcher: {} as ClaudeLauncher, notifier: posts, watcher, groupCheck: async () => false, realm: 'x',
+    launcher: {} as ClaudeLauncher, notifier: posts, watcher, realm: 'x',
   });
   const run = (text: string, where: Where = home, invoker = tester) => actions.run({ cmd: parseCommand(text), body: text, where, invoker });
   /** Put `jsonl` where the hand's transcript lives. */
@@ -161,7 +163,7 @@ function setup(tmux: ScriptedTmux = new ScriptedTmux(), fit?: PaneFit, again?: {
   return { registry, tmux, posts, watcher, actions, run, e, transcript, show, host, dir };
 }
 
-test('a permission prompt is posted, answered by the topic shortcut, and closed out', async () => {
+test('a permission prompt is posted, answered by the room shortcut, and closed out', async () => {
   const s = setup();
   s.tmux.panes.set(s.e.tmuxSession, PERMISSION_PANE);
   await s.watcher.sweep();
@@ -171,7 +173,7 @@ test('a permission prompt is posted, answered by the topic shortcut, and closed 
   assert.deepEqual(s.tmux.keys, ['1']);
   assert.equal(s.registry.findAlive('scout')!.pendingQuestion?.answeredWith, 'Yes');
   await s.watcher.sweep();
-  assert.match(s.posts.out.at(-1)!, /✅ .*resolved — \*\*Yes\*\* sent from Zulip/);
+  assert.match(s.posts.out.at(-1)!, /✅ .*resolved — \*\*Yes\*\* sent from Matrix/);
 });
 
 // The reported failure: a heredoc command under a ticking countdown. In an
@@ -211,7 +213,7 @@ for (const [name, ticks] of [
     assert.match(r.content, /Answer sent/);
     assert.deepEqual(s.tmux.keys, ['1']); // cursor list: no Enter
     await s.watcher.sweep();
-    assert.match(s.posts.out.at(-1)!, /resolved — \*\*Yes\*\* sent from Zulip/);
+    assert.match(s.posts.out.at(-1)!, /resolved — \*\*Yes\*\* sent from Matrix/);
   });
 }
 
@@ -278,7 +280,7 @@ for (const version of ['2.1.323', '2.1.306']) {
     // its own request, not as the first one "already posted".
     const refused = (await s.run('answer scout 1')).content;
     assert.match(refused, /moved on to a different question/);
-    assert.match(refused, /\nNo keys sent\. What its screen shows now is posted in its home topic — answer that post\.$/);
+    assert.match(refused, /\nNo keys sent\. What its screen shows now is posted in its home room — answer that post\.$/);
     assert.deepEqual(s.tmux.keys, []);
     assert.equal(s.e.pendingQuestion?.questions[0].toolUseId, 'toolu_main1');
     assert.equal(s.posts.out.length, 2);
@@ -317,7 +319,7 @@ for (const version of ['2.1.323', '2.1.306']) {
     // Answered at the terminal; the twin is asked while the first still runs.
     // The refusal posts what is on screen now — which takes no key either.
     s.show(name, 'overlap', 'overlap');
-    assert.match((await s.run('answer scout 1')).content, /moved on to a different question[\s\S]*No keys sent\. What its screen shows now is posted in its home topic \(it takes no answer from here — the post says why\)\.$/);
+    assert.match((await s.run('answer scout 1')).content, /moved on to a different question[\s\S]*No keys sent\. What its screen shows now is posted in its home room \(it takes no answer from here — the post says why\)\.$/);
     await s.watcher.sweep();
     assert.equal(s.posts.out.length, 2);
     assert.match(s.posts.out[1], /2 pending requests[\s\S]*\*\*Bash command 2 of 2\*\*/);
@@ -423,7 +425,7 @@ test('the answer goes to the request that was posted, or nowhere', async () => {
 });
 
 test('an answer sent before the current request was posted is for an earlier one: no key', async () => {
-  // TASK-BYSTH. Zulip message ids rise in the order the server took messages
+  // TASK-BYSTH. Server times (Zulip message ids upstream) rise in the order the server took messages
   // in. Two people answer post 77 at once (ids 80, 81) after its prompt gave
   // way to the next: the first is refused and the new request posted (id 90) —
   // the second, written looking at the old post, must not land on the new one.
@@ -443,7 +445,7 @@ test('an answer sent before the current request was posted is for an earlier one
   const late = (await answer('answer scout 1', 81)).content;
   assert.match(late, /^That answer was sent before .*current request was posted, so it was for an earlier one — no keys sent\./);
   assert.deepEqual(s.tmux.keys, []);
-  // Sent after it: an answer to it. (The topic shortcut is the same command.)
+  // Sent after it: an answer to it. (The room shortcut is the same command.)
   assert.match((await answer('2', 91)).content, /Answer sent.*\*\*No\*\*/);
   assert.deepEqual(s.tmux.keys, ['2']);
 });
@@ -543,7 +545,7 @@ for (const version of ['2.1.306', '2.1.323']) {
     assert.equal(q.toolUseId, undefined);
     assert.equal(q.terminalWhy, 'unbound');
     assert.equal(q.entry, 'list');
-    assert.match(s.posts.out[0], /No pending call of the hand identifies this request \(I can tie only its own Bash requests to one, and need its transcript for that\), and it is under Claude Code's countdown: a request asked after it that reads the same could not be told from this one, so I will not pass on an answer\. This permission prompt requires terminal input\. `@\*\*CC Spawner\*\* show scout` reads its screen again\./);
+    assert.match(s.posts.out[0], /No pending call of the hand identifies this request \(I can tie only its own Bash requests to one, and need its transcript for that\), and it is under Claude Code's countdown: a request asked after it that reads the same could not be told from this one, so I will not pass on an answer\. This permission prompt requires terminal input\. `@CC Spawner show scout` reads its screen again\./);
     assert.doesNotMatch(s.posts.out[0], /answer scout|⏳|\bpress\b/);
     assert.match(s.posts.out[0], /nonexistent[\s\S]*Dangerous rm operation[\s\S]*automatically (block|deny) this request in 1:59/);
     for (const tick of ['tick1', 'tick2']) {
@@ -878,7 +880,7 @@ test('once the key is sent, failing to record it is reported as that — sent, a
     // What was sent is still known here, and the close-out says it.
     assert.equal(s.e.pendingQuestion?.answeredWith, label);
     await s.watcher.sweep();
-    assert.match(s.posts.out.at(-1)!, new RegExp(`is resolved — \\*\\*${label}\\*\\* sent from Zulip`));
+    assert.match(s.posts.out.at(-1)!, new RegExp(`is resolved — \\*\\*${label}\\*\\* sent from Matrix`));
     assert.equal(s.e.pendingQuestion, undefined);
   }
   // Before any key the same failure sends nothing and says so.
@@ -894,7 +896,7 @@ test('once the key is sent, failing to record it is reported as that — sent, a
   // stayed here. The post it was sent on takes no further answer, the reply
   // says so, and what is on screen is posted anew — so a retry is not met with
   // "already had an answer" out of the blue.
-  assert.match(failed, /^Could not deliver the answer to .*: tmux: no server\. The key may still have reached its terminal, so the post it was sent on takes no further answer\. What its screen shows now is posted in its home topic — answer that post\.$/);
+  assert.match(failed, /^Could not deliver the answer to .*: tmux: no server\. The key may still have reached its terminal, so the post it was sent on takes no further answer\. What its screen shows now is posted in its home room — answer that post\.$/);
   assert.equal(s.posts.out.length, 2);
   assert.equal(s.e.pendingQuestion?.answered, undefined); // the new post
   s.tmux.sendKeys = async (_n: string, ...k: string[]) => void s.tmux.keys.push(...k);
@@ -1007,7 +1009,7 @@ for (const version of ['2.1.323', '2.1.306']) {
     assert.match((await s.run('answer scout 2')).content, /^Answer sent to .* — \*\*No\*\*\. This confirms the key was sent, not the outcome\.$/);
     assert.deepEqual(s.tmux.keys, ['2', 'Enter']);
     await s.watcher.sweep();
-    assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Zulip/);
+    assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Matrix/);
   });
 
   test(`screen-reader layout: Enter goes only to the same request showing just that digit (Claude ${version})`, async () => {
@@ -1113,7 +1115,7 @@ test('input layouts not known here, and a prompt not shown from its start, send 
     assert.match(s.posts.out.at(-1)!, /requires terminal input/);
     assert.doesNotMatch(s.posts.out.at(-1)!, /answer scout/);
     // TASK-BYSTH: what the post offers instead of an answer — reading it again.
-    assert.match(s.posts.out.at(-1)!, /`@\*\*CC Spawner\*\* show scout` reads its screen again\.\n/);
+    assert.match(s.posts.out.at(-1)!, /`@CC Spawner show scout` reads its screen again\.\n/);
     assert.doesNotMatch(s.posts.out.at(-1)!, /press/);
     assert.match((await s.run('rescan')).content, /already posted.*respond in the terminal/);
     for (const answer of ['answer scout 2', 'answer scout esc']) {
@@ -1128,7 +1130,7 @@ test('the three-option Create-file post gives no hardcoded approval or denial nu
   const s = setup();
   s.tmux.panes.set(s.e.tmuxSession, fixture('2.1.323', 'untimed-create'));
   await s.watcher.sweep();
-  assert.match(s.posts.out[0], /Answer with the displayed option number: `@\*\*CC Spawner\*\* answer scout <number>`/);
+  assert.match(s.posts.out[0], /Answer with the displayed option number: `@CC Spawner answer scout <number>`/);
   assert.match(s.posts.out[0], /> 2\. \*\*Yes, and switch to accept edits .* for this session/);
   assert.match(s.posts.out[0], /> 3\. \*\*No\*\*/);
   assert.doesNotMatch(s.posts.out[0], /to approve|to deny/);
@@ -1146,7 +1148,7 @@ test('the first sweep refreshes a saved legacy permission signature without clai
   s.tmux.panes.set(s.e.tmuxSession, PERMISSION_PANE);
   // An answer that comes in before the first sweep: the saved post is not
   // this run's, so it takes none — and what is on screen is posted there and then.
-  assert.match((await s.run('answer scout 1')).content, /posted before I was last restarted.*no keys sent\. What its screen shows now is posted in its home topic — answer that post\./);
+  assert.match((await s.run('answer scout 1')).content, /posted before I was last restarted.*no keys sent\. What its screen shows now is posted in its home room — answer that post\./);
   assert.deepEqual(s.tmux.keys, []);
   assert.equal(s.posts.out.length, 1);
   assert.match(s.posts.out[0], /^🔐/);
@@ -1185,8 +1187,8 @@ test('an unposted replacement cannot take answers and is retried on the next swe
   s.tmux.panes.set(s.e.tmuxSession, countdownPane('different'));
   s.posts.fail = true;
   const scan = await s.run('rescan');
-  assert.match(scan.content, /could not post in its home topic; will retry/);
-  assert.doesNotMatch(scan.content, /posted in its home topic/);
+  assert.match(scan.content, /could not post in its home room; will retry/);
+  assert.doesNotMatch(scan.content, /posted in its home room/);
   assert.equal(s.posts.out.length, 1);
   assert.notEqual(s.e.pendingQuestion?.sig, old.sig);
   assert.equal(s.e.pendingQuestion?.messageId, undefined);
@@ -1220,11 +1222,11 @@ test('consecutive permission prompts report the choice sent, not a confirmed out
   assert.match(s.posts.out[1], /^🔐.*\n[\s\S]*other-build/);
 });
 
-test('the shortcut only applies in the blocked hand\'s topic', async () => {
+test('the shortcut only applies in the blocked hand\'s room', async () => {
   const s = setup();
   s.tmux.panes.set(s.e.tmuxSession, PERMISSION_PANE);
   await s.watcher.sweep();
-  const r = await s.run('yes', { ...home, topic: 'other' });
+  const r = await s.run('yes', { ...home, roomId: '!other:test', roomName: 'other' });
   assert.match(r.content, /unknown command/);
   assert.deepEqual(s.tmux.keys, []);
 });
@@ -1269,11 +1271,12 @@ test('press sends named keys and literal text; rescan reports and clears', async
 });
 
 test('attribution headers: templates filled, unsafe names refused', () => {
-  const req = { personaName: 'Claude-Code-x', spawnedBy: 'Tester\nInjected: 1', streamName: 's', topic: 't' };
-  assert.deepEqual(renderHeaders({ 'x-a': '{hand}/{stream}', 'x-b': '{spawnedBy}', 'x-c': '{nope}' }, req), [
+  const req = { personaName: 'Claude-Code-x', spawnedBy: 'Tester\nInjected: 1', roomName: 's', roomId: '!r:test' };
+  assert.deepEqual(renderHeaders({ 'x-a': '{hand}/{room}', 'x-b': '{spawnedBy}', 'x-c': '{nope}', 'x-d': '{roomId}' }, req), [
     'x-a: Claude-Code-x/s',
     'x-b: Tester?Injected: 1',
     'x-c: {nope}',
+    'x-d: !r:test',
   ]);
   assert.throws(() => renderHeaders({ 'bad name': 'v' }, req), /bad header name/);
 });
@@ -1334,14 +1337,14 @@ test('permission answers require creator/owner; shared AskUserQuestion stays col
   for (const pane of [PERMISSION_PANE, ASK_PANE]) {
     s.tmux.panes.set(s.e.tmuxSession, pane);
     await s.watcher.sweep();
-    const result = await s.run('answer scout 1', home, { ...tester, userId: 9 });
+    const result = await s.run('answer scout 1', home, { ...tester, userId: OWNER });
     assert.match(result.content, /Answer sent/);
   }
   s.tmux.keys = [];
   s.tmux.panes.set(s.e.tmuxSession, PERMISSION_PANE);
   await s.watcher.sweep();
   // Change creator while retaining a generally allowed invoker.
-  s.e.spawnedBy = { userId: 2, username: 'Other' };
+  s.e.spawnedBy = { userId: '@other:test', username: 'Other' };
   assert.match((await s.run('yes')).content, /Only this hand's creator/);
   assert.deepEqual(s.tmux.keys, []);
   s.tmux.panes.set(s.e.tmuxSession, ASK_PANE);
@@ -1419,7 +1422,7 @@ for (const version of ['2.1.323', '2.1.306']) {
     assert.deepEqual(s.tmux.keys, ['2']);
     s.tmux.panes.set(s.e.tmuxSession, '> working');
     await s.watcher.sweep();
-    assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Zulip/);
+    assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Matrix/);
     // 50 rows is the configured height: nothing to restore.
     assert.deepEqual(s.tmux.resizes, [50]);
     assert.equal(s.e.paneGrown, undefined);
@@ -1465,7 +1468,7 @@ for (const version of ['2.1.323', '2.1.306']) {
     const q = s.e.pendingQuestion!.questions[0];
     assert.equal(q.terminalWhy, 'cut');
     assert.equal(q.toolUseId, 'toolu_main0'); // the hint against reposting, as before
-    assert.match(s.posts.out[0], /The top of this prompt is off the hand's screen[\s\S]*could not make it tall enough[\s\S]*will not pass on an answer to it[\s\S]*requires terminal input\. `@\*\*CC Spawner\*\* show scout` reads its screen again\./);
+    assert.match(s.posts.out[0], /The top of this prompt is off the hand's screen[\s\S]*could not make it tall enough[\s\S]*will not pass on an answer to it[\s\S]*requires terminal input\. `@CC Spawner show scout` reads its screen again\./);
     assert.doesNotMatch(s.posts.out[0], /answer scout|press|⏳/);
     await s.watcher.sweep();
     assert.deepEqual(s.tmux.resizes, [30]);
@@ -1609,22 +1612,22 @@ test('a very long request is posted as its two ends; it is approved only after `
   assert.equal(s.e.pendingQuestion?.abridged, true);
   const card = s.posts.out[0];
   assert.ok(card.length <= 9500);
-  assert.match(card, /This request is too long to post unasked \(406 rows\): below are its first and last rows\. `@\*\*CC Spawner\*\* show scout` posts all of it, in 4 messages, and I pass on an approval only after that\. `@\*\*CC Spawner\*\* answer scout esc` dismisses it as it is\./);
+  assert.match(card, /This request is too long to post unasked \(406 rows\): below are its first and last rows\. `@CC Spawner show scout` posts all of it, in 4 messages, and I pass on an approval only after that\. `@CC Spawner answer scout esc` dismisses it as it is\./);
   assert.doesNotMatch(card, /Answer with the displayed option number/);
   const shown = quoted([card]);
   assert.deepEqual(shown.slice(0, 3), rows.slice(0, 3));
   assert.deepEqual(shown.slice(-3), rows.slice(-3));
-  assert.match(card, new RegExp(`\\n\\*… ${rows.length - shown.length} rows not shown here — \`@\\*\\*CC Spawner\\*\\* show scout\` posts them …\\*\\n`));
+  assert.match(card, new RegExp(`\\n\\*… ${rows.length - shown.length} rows not shown here — \`@CC Spawner show scout\` posts them …\\*\\n`));
   // No approval — nor any other option — on a request nobody was shown.
   for (const answer of ['answer scout 1', 'answer scout 2', '1', 'yes']) {
-    assert.match((await s.run(answer)).content, /too long to post unasked, so only its first and last rows are in the topic — no keys sent\. `show scout` posts all of it/);
+    assert.match((await s.run(answer)).content, /too long to post unasked, so only its first and last rows are in the room — no keys sent\. `show scout` posts all of it/);
   }
   assert.deepEqual(s.tmux.keys, []);
   await s.watcher.sweep();
   assert.equal(s.posts.out.length, 1);
 
   // show: all of it, in order, then the options and how to answer.
-  assert.match((await s.run('show scout')).content, /its permission prompt, as its screen shows it now, is posted in its home topic — answer that post\./);
+  assert.match((await s.run('show scout')).content, /its permission prompt, as its screen shows it now, is posted in its home room — answer that post\./);
   assert.equal(s.posts.out.length, 5);
   assert.deepEqual(quoted(s.posts.out.slice(1)), rows);
   for (const post of s.posts.out) assert.ok(post.length <= 9500);
@@ -1653,7 +1656,7 @@ test('a very long request is posted as its two ends; it is approved only after `
   assert.deepEqual(esc.tmux.keys, ['Escape']);
 });
 
-test('show reads the hand\'s screen again and posts what is open, by name or in its topic', async () => {
+test('show reads the hand\'s screen again and posts what is open, by name or in its room', async () => {
   const s = setup();
   assert.match((await s.run('show scout')).content, /\*\*Claude-Code-opus-5-5-scout\*\* — no dialog is open on its screen\./);
   assert.match((await s.run('show')).content, /show needs a hand — `show <name>`/);
@@ -1662,7 +1665,7 @@ test('show reads the hand\'s screen again and posts what is open, by name or in 
 
   // Open, not yet swept: show posts it; it is then the request an answer answers.
   s.show('heredoc6-2.1.323', 'tick0');
-  assert.match((await s.run('show scout')).content, /its permission prompt, as its screen shows it now, is posted in its home topic — answer that post\./);
+  assert.match((await s.run('show scout')).content, /its permission prompt, as its screen shows it now, is posted in its home room — answer that post\./);
   assert.equal(s.posts.out.length, 1);
   assert.equal(s.e.pendingQuestion?.questions[0].toolUseId, 'toolu_main0');
   // Asked again, it posts again — the request as it reads now (a tick later).
@@ -1671,8 +1674,8 @@ test('show reads the hand\'s screen again and posts what is open, by name or in 
   assert.equal(s.posts.out.length, 4);
   assert.match(s.posts.out[3], /this request in 1:57/);
   assert.equal(s.e.pendingQuestion?.sig, JSON.parse(JSON.stringify(s.e.pendingQuestion)).sig);
-  // In another topic the bare form does not guess.
-  assert.match((await s.run('show', { ...home, topic: 'elsewhere' })).content, /show needs a hand/);
+  // In another room the bare form does not guess.
+  assert.match((await s.run('show', { ...home, roomId: '!elsewhere:test', roomName: 'elsewhere' })).content, /show needs a hand/);
   assert.match((await s.run('answer scout 2')).content, /Answer sent.*\*\*No\*\*/);
 
   // Gone from the screen: closed out, as rescan would.
@@ -1686,7 +1689,7 @@ test('show reads the hand\'s screen again and posts what is open, by name or in 
   // A prompt that takes no answer from here is posted with that said.
   const cut = setup();
   cut.show('heredoc400-2.1.323', 'tick0');
-  assert.match((await cut.run('show scout')).content, /is posted in its home topic \(it takes no answer from here yet — the post says why\)\./);
+  assert.match((await cut.run('show scout')).content, /is posted in its home room \(it takes no answer from here yet — the post says why\)\./);
   // An unreadable screen changes nothing.
   cut.tmux.capturePane = async () => {
     throw new Error('sudo: a password is required');
@@ -1717,7 +1720,7 @@ test('one post takes one answer: a second answer to it is refused, and a prompt 
   const cards = () => s.posts.out.filter((post) => post.startsWith('🔐')).length;
   const answer = (text: string, messageId: number) => s.actions.run({ cmd: parseCommand(text), body: text, where: home, invoker: tester, messageId });
   const second = (await answer('answer scout 1', 90)).content;
-  assert.match(second, /request already had an answer from Zulip \(\*\*Yes\*\*\) — no keys sent\. What its screen shows now is posted in its home topic — answer that post\.$/);
+  assert.match(second, /request already had an answer from Matrix \(\*\*Yes\*\*\) — no keys sent\. What its screen shows now is posted in its home room — answer that post\.$/);
   assert.equal(cards(), 2);
   assert.equal(s.e.pendingQuestion?.answeredWith, undefined);
   // …and a third, sent before that new post was up, is for the old one as well.
@@ -1738,7 +1741,7 @@ test('one post takes one answer: a second answer to it is refused, and a prompt 
   gone.show('heredoc6-2.1.323', 'tick0');
   await gone.watcher.sweep();
   assert.match((await gone.run('answer scout 1')).content, /Answer sent/);
-  assert.match((await gone.run('answer scout 1')).content, /already had an answer from Zulip \(\*\*Yes\*\*\) — no keys sent\. No prompt is on its screen now\.$/);
+  assert.match((await gone.run('answer scout 1')).content, /already had an answer from Matrix \(\*\*Yes\*\*\) — no keys sent\. No prompt is on its screen now\.$/);
   assert.deepEqual(gone.tmux.keys, ['1']);
   // Raw keys are not an answer: `press` leaves the post as it is (as before).
   const raw = setup();
@@ -1765,7 +1768,7 @@ test('twins with no place in the queue (bypass mode) take no key until one call 
   const posted = s.e.pendingQuestion!;
   assert.deepEqual(posted.questions[0].lookalikes, ['toolu_a', 'toolu_b']);
   assert.equal(posted.questions[0].terminalWhy, 'lookalike');
-  assert.match(s.posts.out[0], /2 pending requests of this hand read exactly like this one, and nothing on its screen says which of them is asking\. An answer could reach another of them than the one you see, so I will not pass one on\. This permission prompt requires terminal input\. Once only one of them is left pending I can tell it, and post it to be answered\. `@\*\*CC Spawner\*\* show scout` reads its screen again\./);
+  assert.match(s.posts.out[0], /2 pending requests of this hand read exactly like this one, and nothing on its screen says which of them is asking\. An answer could reach another of them than the one you see, so I will not pass one on\. This permission prompt requires terminal input\. Once only one of them is left pending I can tell it, and post it to be answered\. `@CC Spawner show scout` reads its screen again\./);
   assert.doesNotMatch(s.posts.out[0], /answer scout|toolu_|\bpress\b/);
   // Through the ticks — its own or its twin's — it is that one post, and no
   // answer is passed on: not at once, not a tick later, not `esc`.
@@ -1827,7 +1830,7 @@ test('the screen is the last thing read before a key: a request that took the po
     assert.equal(s.e.pendingQuestion?.questions[0].toolUseId, 'toolu_main0');
     let ops = traced(s, () => s.show(`pair-${version}`, 'overlap', 'overlap')); // approved at the terminal meanwhile
     const r = (await s.run('answer scout 2')).content;
-    assert.match(r, /moved on to a different question[\s\S]*No keys sent\. What its screen shows now is posted in its home topic — answer that post\.$/, version);
+    assert.match(r, /moved on to a different question[\s\S]*No keys sent\. What its screen shows now is posted in its home room — answer that post\.$/, version);
     assert.deepEqual(s.tmux.keys, [], version);
     // One read of the transcript, and after it nothing but the screen.
     assert.deepEqual(ops, ['screen', 'size', 'read', 'screen'], version);
@@ -1845,7 +1848,7 @@ test('the screen is the last thing read before a key: a request that took the po
     t.show(`twin-${version}`, 'first', 'first');
     await t.watcher.sweep();
     ops = traced(t, () => t.tmux.panes.set(t.e.tmuxSession, screen(`twin-${version}`, 'overlap')));
-    assert.match((await t.run('answer scout 2')).content, /No keys sent\. What its screen shows now is posted in its home topic \(it takes no answer from here — the post says why\)\.$/, version);
+    assert.match((await t.run('answer scout 2')).content, /No keys sent\. What its screen shows now is posted in its home room \(it takes no answer from here — the post says why\)\.$/, version);
     assert.deepEqual(ops, ['screen', 'size', 'read', 'screen'], version);
     assert.match(t.posts.out[1], /\*\*Bash command 2 of 2\*\*/);
     assert.match((await t.run('answer scout 2')).content, /requires terminal input — no keys sent/, version);
@@ -1859,13 +1862,13 @@ test('a refused answer says what the new post is: one to answer, one that takes 
   cut.show('heredoc6-2.1.323', 'tick0');
   await cut.watcher.sweep();
   cut.show('heredoc400-2.1.323', 'tick0');
-  assert.match((await cut.run('answer scout 1')).content, /No keys sent\. What its screen shows now is posted in its home topic \(it takes no answer from here — the post says why\)\.$/);
+  assert.match((await cut.run('answer scout 1')).content, /No keys sent\. What its screen shows now is posted in its home room \(it takes no answer from here — the post says why\)\.$/);
   // …a very long one.
   const long = setup();
   long.show('heredoc6-2.1.323', 'tick0');
   await long.watcher.sweep();
   long.tmux.panes.set(long.e.tmuxSession, longPane(400));
-  assert.match((await long.run('answer scout 1')).content, /No keys sent\. What its screen shows now is posted in its home topic \(its first and last rows; `show scout` posts all of it\)\.$/);
+  assert.match((await long.run('answer scout 1')).content, /No keys sent\. What its screen shows now is posted in its home room \(its first and last rows; `show scout` posts all of it\)\.$/);
   assert.deepEqual([...cut.tmux.keys, ...long.tmux.keys], []);
 });
 
@@ -1928,7 +1931,7 @@ for (const version of ['2.1.323', '2.1.306']) {
       if (k[0] === 'Tab') s.tmux.panes.set(n, next);
     };
     const r = (await s.run('answer scout 2')).content;
-    assert.match(r, /^Only part of the answer reached .*: sent `Tab`, then stopped — its screen no longer shows the request the answer was for, so nothing more was sent\. The dialog may be half-answered\. What its screen shows now is posted in its home topic — answer that post\.$/);
+    assert.match(r, /^Only part of the answer reached .*: sent `Tab`, then stopped — its screen no longer shows the request the answer was for, so nothing more was sent\. The dialog may be half-answered\. What its screen shows now is posted in its home room — answer that post\.$/);
     assert.deepEqual(s.tmux.keys, ['Tab']); // never the digit
     assert.equal(s.posts.out.length, 2);
     assert.match(s.posts.out[1], /answer scout <number>[\s\S]*automatically (block|deny) this request in 1:5\d/);
@@ -2014,7 +2017,7 @@ test('raw keys after an answer do not make its post take another answer', async 
   assert.match((await s.run('press scout up')).content, /Sent `Up`/);
   assert.deepEqual([s.e.pendingQuestion?.answered, s.e.pendingQuestion?.answeredWith], [true, 'keys Up']);
   const again = (await s.run('answer scout 2')).content;
-  assert.match(again, /already had an answer from Zulip — no keys sent\. What its screen shows now is posted in its home topic — answer that post\.$/);
+  assert.match(again, /already had an answer from Matrix — no keys sent\. What its screen shows now is posted in its home room — answer that post\.$/);
   assert.deepEqual(s.tmux.keys, ['1', 'Up']);
   // The post that refusal made is a new one, and takes one answer.
   assert.equal(s.posts.out.length, 2);
@@ -2065,7 +2068,7 @@ test('an answer older than the post of the dialog now open is not passed on — 
   s.tmux.panes.set(s.e.tmuxSession, ASK_PANE);
   assert.match(await answer(11), /moved on to a different question[\s\S]*No keys sent\. What its screen shows now is posted/);
   assert.equal(s.e.pendingQuestion?.messageId, '20');
-  assert.match(await answer(12), /That answer was sent before \*\*.*\*\*'s current question was posted, so it was for an earlier one — no keys sent\. The question to answer is the last one posted in its home topic\.$/);
+  assert.match(await answer(12), /That answer was sent before \*\*.*\*\*'s current question was posted, so it was for an earlier one — no keys sent\. The question to answer is the last one posted in its home room\.$/);
   assert.deepEqual(s.tmux.keys, []);
   // One written after the post is an answer to it.
   assert.match(await answer(21), /Answer sent/);
@@ -2162,7 +2165,7 @@ test('a tied prompt posted with no countdown, then on screen under one: asked ag
   assert.deepEqual([q.toolUseId, q.expiry, q.requiresTerminal], ['toolu_main0', undefined, undefined]);
   // The same call is still the only pending one the watcher can read; the screen has a countdown.
   s.tmux.panes.set(s.e.tmuxSession, ticking);
-  assert.match((await s.run('answer scout 1')).content, /moved on to a different question[\s\S]*No keys sent\. What its screen shows now is posted in its home topic — answer that post\.$/);
+  assert.match((await s.run('answer scout 1')).content, /moved on to a different question[\s\S]*No keys sent\. What its screen shows now is posted in its home room — answer that post\.$/);
   assert.deepEqual(s.tmux.keys, []);
   assert.equal(s.posts.out.length, 2);
   assert.ok(s.e.pendingQuestion?.questions[0].expiry?.at);
@@ -2236,7 +2239,7 @@ test("a prompt is read from the hand's own pane and answered into it, whichever 
   assert.deepEqual([...new Set(tmux.captured)], ['%0']); // the selected pane was never so much as read
   assert.equal(tmux.panes.get('%1'), PERMISSION_PANE); // the other session still has its prompt
   await s.watcher.sweep();
-  assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Zulip/);
+  assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Matrix/);
 
   // The other session's prompt alone is nobody's here: no card, no key.
   const other = new PanesTmux({ '%0': HAND, '%1': SIBLING });
@@ -2275,7 +2278,7 @@ test("a prompt is read from the hand's own pane and answered into it, whichever 
   assert.deepEqual([...new Set(ask.sentTo)], ['%0']);
 });
 
-test("when the hand's own pane cannot be told, nothing is read and nothing is keyed; its topic is told once", async () => {
+test("when the hand's own pane cannot be told, nothing is read and nothing is keyed; its room is told once", async () => {
   // Its pane is gone and the session lives on in a pane someone opened.
   const tmux = new PanesTmux({ '%0': HAND, '%1': 'bash' });
   const s = setup(tmux);
@@ -2311,7 +2314,7 @@ test("when the hand's own pane cannot be told, nothing is read and nothing is ke
   // prompt is posted anew, and that post is answered into the new pane.
   tmux.started = { '%1': 'bash', '%2': HAND.replace('--session-id', '--resume') };
   const moved = (await s.run('answer scout 1')).content;
-  assert.match(moved, /^Could not deliver the answer to .*: the hand is in another terminal pane than the one this request was posted from\.\nNo keys sent\. What its screen shows now is posted in its home topic — answer that post\.$/);
+  assert.match(moved, /^Could not deliver the answer to .*: the hand is in another terminal pane than the one this request was posted from\.\nNo keys sent\. What its screen shows now is posted in its home room — answer that post\.$/);
   assert.deepEqual(tmux.sentTo, []);
   assert.equal(s.posts.out.length, 3);
   assert.match(s.posts.out[2], /^🔐 [^\n]*\n♻️ This replaces an earlier post of this request/);
@@ -2320,7 +2323,7 @@ test("when the hand's own pane cannot be told, nothing is read and nothing is ke
   assert.equal(s.posts.out.length, 3); // posted once; no second warning either
   assert.match((await s.run('answer scout 1')).content, /Answer sent.*\*\*Yes\*\*/);
   assert.deepEqual(tmux.sentTo, ['%2']);
-  // …and should that go wrong again later, its topic is told again.
+  // …and should that go wrong again later, its room is told again.
   tmux.started = { '%1': 'bash' };
   await s.watcher.sweep();
   assert.equal(s.posts.out.filter((post) => post.startsWith('⚠️')).length, 2);
@@ -2440,7 +2443,7 @@ test('a card is for the pane it was read from: the hand found in another pane ge
   assert.deepEqual(tmux.sentTo, ['%4']);
 });
 
-test('the warning that a hand\'s pane cannot be told is repeated until it has reached its topic', async () => {
+test('the warning that a hand\'s pane cannot be told is repeated until it has reached its room', async () => {
   const tmux = new PanesTmux({ '%1': 'bash' });
   const s = setup(tmux);
   s.posts.fail = true;
@@ -2480,7 +2483,7 @@ test('a card posted before a restart authorizes nothing: the prompt is posted an
       assert.equal(loaded.sig, pr17Card(PERMISSION_PANE).sig);
       if (first === 'answer') {
         // Before the first sweep: no key on the old card; the prompt is posted there and then.
-        assert.match((await s.run('answer scout 1')).content, /posted before I was last restarted, and a post from before a restart takes no answer — no keys sent\. What its screen shows now is posted in its home topic — answer that post\./);
+        assert.match((await s.run('answer scout 1')).content, /posted before I was last restarted, and a post from before a restart takes no answer — no keys sent\. What its screen shows now is posted in its home room — answer that post\./);
         assert.deepEqual(s.tmux.keys, []);
       } else {
         await s.watcher.sweep();
@@ -2558,7 +2561,7 @@ test('a PR #17 card that left out the middle of a request, or changed it, does n
     // Its two ends only: no approval on that either, until `show` has posted all of it —
     // and then only by an answer sent after the last of those posts.
     assert.match((await answer(101)).content, /too long to post unasked.*no keys sent/);
-    assert.match((await s.run('show scout')).content, /is posted in its home topic — answer that post/);
+    assert.match((await s.run('show scout')).content, /is posted in its home room — answer that post/);
     assert.deepEqual(quoted(s.posts.out.slice(1)), pane.split('\n').slice(2, -6));
     assert.equal(now.pendingQuestion?.messageId, '101');
     assert.equal(now.pendingQuestion?.lastMessageId, '104');
@@ -2629,10 +2632,10 @@ integrationTest('real tmux: with another session\'s like-reading prompt in the s
     assert.equal(existsSync(join(dir, 'other.key')), false);
     assert.match(await real.capturePane(other), /Do you want to proceed\?/); // the other session's request is untouched
     await s.watcher.sweep();
-    assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Zulip/);
+    assert.match(s.posts.out.at(-1)!, /resolved — \*\*No\*\* sent from Matrix/);
 
     // The hand's pane goes; the session lives on in the other. Its prompt is
-    // not the hand's: no card for it, no raw key into it, and the topic is told.
+    // not the hand's: no card for it, no raw key into it, and the room is told.
     await raw('kill-pane', '-t', hand);
     await s.watcher.sweep();
     await s.watcher.sweep();

@@ -61,11 +61,12 @@ export function testConfig(dir: string, overrides: Partial<SpawnerConfig> = {}):
   const envFile = join(dir, 'agents.env');
   writeFileSync(envFile, 'ANTHROPIC_API_KEY=gate-token-from-env-file\nCLAUDE_CODE_EFFORT_LEVEL=low\n');
   return {
-    spawnerRc: join(dir, 'spawner.zuliprc'),
-    adminRc: join(dir, 'admin.zuliprc'),
-    allowedStreams: ['cc-hands'],
-    allowedUsers: [1],
-    allowedGroups: [],
+    appserviceFile: join(dir, 'appservice.json'),
+    spawnerLocalpart: 'cc-spawner',
+    spawnerDisplayName: 'CC Spawner',
+    handPrefix: 'cc-',
+    allowedRooms: ['!home:test'],
+    allowedUsers: ['@tester:test'],
     allowedResidents: [],
     devMode: true,
     tmuxSocket: join(dir, 'tmux.sock'),
@@ -81,11 +82,10 @@ export function testConfig(dir: string, overrides: Partial<SpawnerConfig> = {}):
     agentsEnvFile: envFile,
     claudeBin: overrides.claudeBin ?? fakeClaude(dir),
     nodeBin: 'node',
-    zulipMcp: '/opt/zulip_mcp/build/index.js',
+    matrixMcpBin: '/opt/matrix-mcp/bin/matrix-mcp',
     bridgePlugin: 'mcpl-bridge@mcpl-bridge-dev',
+    handMemoryMax: '',
     attributionHeaders: { 'x-origin': 'cc-spawner', 'x-channel': '{hand}', 'x-counterparty': '{spawnedBy}' },
-    handDmAllowlist: [],
-    catchupLimit: 500,
     ...overrides,
   };
 }
@@ -93,3 +93,27 @@ export function testConfig(dir: string, overrides: Partial<SpawnerConfig> = {}):
 /** Real-tmux integration is opt-in. Default npm test must be offline-only. */
 export const integrationEnabled = process.env.CC_SPAWNER_INTEGRATION === '1';
 export const integrationTest: typeof test = integrationEnabled ? test : test.skip;
+
+/** The home room of most tests, and its Where. */
+export const HOME_ROOM = { roomId: '!home:test', roomName: 'cc-hands' } as const;
+export const homeWhere = { kind: 'room' as const, ...HOME_ROOM };
+/** The usual caller: an allow-listed person. */
+export const tester = { userId: '@tester:test', name: 'Tester', kind: 'user' as const };
+
+/** A Provisioner stand-in with the Matrix provisioner's surface; records calls. */
+export function fakeProvisioner(overrides: Record<string, unknown> = {}) {
+  const calls: { method: string; args: unknown[] }[] = [];
+  const record = (method: string, result: unknown) => async (...args: unknown[]) => { calls.push({ method, args }); return typeof result === 'function' ? (result as (...a: unknown[]) => unknown)(...args) : result; };
+  const provisioner = {
+    calls,
+    ensure: record('ensure', (displayName: string, localpart: string) => ({ bot: { userId: `@${localpart}:test` }, created: true })),
+    credentials: record('credentials', (userId: string) => ({ homeserver: 'https://matrix.test', user_id: userId, device_id: 'HANDTEST', access_token: 'hand-token' })),
+    subscribe: record('subscribe', undefined),
+    deactivate: record('deactivate', undefined),
+    rename: record('rename', undefined),
+    lastPostOf: record('lastPostOf', undefined),
+    userIdFor: (localpart: string) => `@${localpart}:test`,
+    ...overrides,
+  };
+  return provisioner;
+}

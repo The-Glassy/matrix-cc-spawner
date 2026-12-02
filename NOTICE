@@ -19,3 +19,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+matrix-cc-spawner is a port of zulip-cc-spawner (https://github.com/csd-oss/zulip-cc-spawner,
+MIT, Copyright (c) 2026 antra-tess and contributors), itself a port of cc-spawner
+(https://github.com/anima-research/cc-spawner, MIT). The Matrix surface (src/matrix.ts,
+src/mcpl-client.ts, src/control.ts, src/notifier.ts, src/provision.ts and the hand wiring)
+is Copyright (c) 2026 The-Glassy, under the same MIT license as above.
+
+Hands run with mcpl-cc-bridge (https://github.com/anima-research/mcpl-cc-bridge, MIT,
+Copyright (c) 2026 Anima Research) and matrix-mcp (https://github.com/The-Glassy/matrix-mcp,
+a fork of https://github.com/mindroom-ai/matrix-mcp, MIT); neither is vendored here.

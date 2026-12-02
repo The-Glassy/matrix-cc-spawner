@@ -1,12 +1,12 @@
+import { roomLink } from './matrix.js';
 import type { BotEntry, Registry } from './registry.js';
 
 /**
- * One physical line, with registry text unable to introduce Markdown or bridge
- * tokens. Zulip's server renderer has no backslash-escape pattern, so `\*`
- * would show its backslash. Numeric character references do render (Zulip's
- * entity pattern, and its serializer keeps them even in link labels) and
- * contain no delimiter, so they neutralize table pipes, code spans, emphasis,
- * `~~`, `$$` KaTeX, mentions, stream links, `<time:>`, emoji and URLs.
+ * One physical line, with registry text unable to introduce Markdown or
+ * mentions. Numeric character references render as the character in Matrix
+ * HTML (matrix-mcp's Markdown renderer decodes entities) and contain no
+ * delimiter, so they neutralize table pipes, code spans, emphasis, links,
+ * Matrix ids (no accidental pills) and URLs.
  */
 const LIST_SIGNIFICANT = /[\\`*_{}\[\]()<>#!|~$&:@]/g;
 export function listText(value: string): string {
@@ -18,27 +18,11 @@ export function listCode(value: string): string {
   return /^[A-Za-z0-9%:-]+$/.test(value) ? `\`${value}\`` : listText(value);
 }
 
-// Zulip's hash components use dot-hex escaping, including for literal dots.
-const hashComponent = (value: string) => encodeURIComponent(value)
-  .replace(/\./g, '%2E').replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
-  .replace(/%/g, '.');
-
-export function listHome(e: Pick<BotEntry, 'streamId' | 'streamName' | 'topic'>): string {
-  const stream = e.streamName;
-  const topic = e.topic;
-  // Native Zulip links are the most compact form, but their delimiters cannot
-  // safely represent every topic. Use an explicit narrow for those names.
-  // Zulip matches TeX (`$$`) and `@**` mentions before stream links, and a
-  // trailing `@123` would make it a message link; `&` would decode entities.
-  const nativeSafe = (s: string) => !/[|`*_>\[\]\\$&@\p{Cc}\u2028\u2029]/u.test(s);
-  if (stream && nativeSafe(stream) && (!topic || nativeSafe(topic))) {
-    return topic ? `#**${stream}>${topic}**` : `#**${stream}**`;
-  }
-  const label = listText(`#${stream || 'unknown stream'}${topic ? ` > ${topic}` : ''}`);
-  if (Number.isSafeInteger(e.streamId) && e.streamId > 0) {
-    return `[${label}](#narrow/stream/${e.streamId}${topic ? `/topic/${hashComponent(topic)}` : ''})`;
-  }
-  return stream || topic ? label : 'home unknown';
+/** The home room as a matrix.to link (Element shows it as a room pill). */
+export function listHome(e: Pick<BotEntry, 'roomId' | 'roomName'>): string {
+  if (!e.roomId) return 'home unknown';
+  const label = listText(e.roomName || e.roomId);
+  return `[${label}](${roomLink(e.roomId)})`;
 }
 
 export function relativeActivity(timestamp: string | undefined, now = Date.now()): string {
@@ -67,7 +51,7 @@ export function listIdentity(e: BotEntry, registry: Registry): string {
   return `**${listText(name)}**${target}`;
 }
 
-/** Blank lines on both sides are required by Zulip's table renderer. */
+/** Blank lines on both sides keep the table a block of its own (Element renders Matrix HTML tables). */
 export function listTable(stopped: boolean, rows: string[][]): string {
   const columns = ['Hand', 'Model', 'Home', ...(stopped ? ['Size'] : []), 'Activity', 'Creator'];
   return `\n| ${columns.join(' | ')} |\n| ${columns.map(() => '---').join(' | ')} |\n` +

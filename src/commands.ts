@@ -17,16 +17,16 @@
  *   help
  */
 export type Command =
-  | { kind: 'spawn'; model: string; friendly?: string; effort?: string; engine?: 'claude' | 'codex' }
+  | { kind: 'spawn'; model: string; friendly?: string; effort?: string; engine?: 'claude' | 'codex'; from?: string }
   | { kind: 'model'; target: string; model?: string; effort?: string }
   | { kind: 'rename'; target: string; friendly: string }
   | { kind: 'models' }
-  | { kind: 'list'; stopped?: boolean; bySize?: boolean; creator?: 'mine' | 'unknown' | number }
+  | { kind: 'list'; stopped?: boolean; bySize?: boolean; creator?: 'mine' | 'unknown' | string }
   | { kind: 'delete'; target: string; confirm?: boolean; forceLegacy?: boolean; legacyToken?: string }
   | { kind: 'stop'; target: string }
   | { kind: 'peek'; target: string; lines?: number; here?: boolean }
   | { kind: 'answer'; target: string; spec: string }
-  /** Without a target: the one hand blocked on a dialog in the invoking topic. */
+  /** Without a target: the one hand blocked on a dialog in the invoking room. */
   | { kind: 'show'; target?: string }
   | { kind: 'press'; target: string; keys: string[] }
   | { kind: 'rescan' }
@@ -111,9 +111,9 @@ export function effortError(effort: string, model: string, engine?: Engine): str
 }
 
 export const USAGE = [
-  'Usage (mention me):',
-  '`spawn <model> [name=<friendly-or-listed-target>] [effort=<level>] [engine=codex|claude]` — spawn a hand whose home is this stream + topic (model explicit: fable-5-2, opus-5-5, sonnet-5-5, haiku-4-5, … or a full id; Claude effort: low, medium, high, xhigh, max, ultracode — kept across revivals, `effort=default` clears it)',
-  'Codex: `gpt-*` → `codex` CLI; other ids → `claude`. Override with `engine=codex|claude`. Display names: `[cx-<model>] <name>` (Claude: `[cc-<model>] <name>`); new bot emails/tmux/workdirs use only `cx-<name>` / `cc-<name>`.',
+  'Usage (mention me — the pill — at the start of the message; in a direct chat with me no mention is needed):',
+  '`spawn <model> [name=<friendly-or-listed-target>] [effort=<level>] [engine=codex|claude]` — spawn a hand whose home is this room (model explicit: fable-5-2, opus-5-5, sonnet-5-5, haiku-4-5, … or a full id; Claude effort: low, medium, high, xhigh, max, ultracode — kept across revivals, `effort=default` clears it)',
+  'Codex: `gpt-*` → `codex` CLI; other ids → `claude`. Override with `engine=codex|claude`. Matrix shows `CC <model> <name>` / `Codex <name>`; the user is `@cc-<name>` (Codex `@cc-cx-<name>`), tmux and workdir `cc-<name>` / `cx-<name>`.',
   `Codex efforts: ${[...new Set(MODEL_CAPABILITIES.filter((r) => r.engine === 'codex').flatMap((r) => r.efforts))].join(', ')} (passed through; model-dependent).`,
   '`model <hand> [<model>] [effort=...]` — live same-engine switch (follows creatorOnlyControls; open by default); omit model to list the live menu',
   '`rename <hand> <new-friendly-name>` — change the visible name only (follows creatorOnlyControls; open by default); old names remain aliases, including on revival',
@@ -122,12 +122,13 @@ export const USAGE = [
   '`list` — show running hands',
   '`list stopped` — stopped hands with short name, creator, linked home and relative last activity',
   '`delete <hand> force-legacy` — configured admins only: preview legacy paths/bot IDs, then use the separate expiring confirmation token shown. No creation attestation is fabricated.',
-  '`list stopped [mine|by=<user-id>|by=unknown] [by size]` — filter by recorded creator; show bounded apparent work-dir sizes in MB (GB at 1,000 MB), largest measured first with by size; partial/unknown sizes are labelled.',
-  '`delete <hand> [confirm]` — creator/owner only, regardless of creatorOnlyControls; stopped hands only. Without confirm, preview registry entries, hand dir, workDir and bot deactivation; confirm permanently removes them (only proven spawner-created bots are deactivated). Replies here.',
+  '`list stopped [mine|by=<@user:server>|by=unknown] [by size]` — filter by recorded creator; show bounded apparent work-dir sizes in MB (GB at 1,000 MB), largest measured first with by size; partial/unknown sizes are labelled.',
+  '`delete <hand> [confirm]` — creator/owner only, regardless of creatorOnlyControls; stopped hands only. Without confirm, preview registry entries, hand dir, workDir and the Matrix user\'s retirement; confirm permanently removes them (only users the spawner created are retired: they leave their rooms and every device is logged out). Replies here.',
+  '`spawn <model> name=<n> from=<session id | .jsonl path>` — a new hand that starts as a fork of an earlier Claude Code or Codex conversation (it keeps that history; the original is not touched)',
   '`stop <name>` — stop a hand (identity and conversation are kept; `spawn` the same name revives it, optionally with a new home/model)',
-  '`peek <name> [lines] [here]` — terminal tail (default 20 lines), DM by default; here shares it with everyone in the invoking topic (or replies in the invoking DM)',
+  '`peek <name> [lines] [here]` — terminal tail (default 20 lines), in a direct chat by default; here shares it with everyone in the invoking room',
   '`answer <name> <choice>` — answer a hand\'s pending question or permission prompt (`2`, `1,3`, `yes`/`no`, `text: …`, or `esc`)',
-  '`show <name>` — read a blocked hand\'s screen again and post the request it is waiting on, in full; in its topic, `show` is enough. An answer is checked against the newest post: if the request changed or expired meanwhile, nothing is sent and the current one is posted',
+  '`show <name>` — read a blocked hand\'s screen again and post the request it is waiting on, in full; in its room, `show` is enough. An answer is checked against the newest post: if the request changed or expired meanwhile, nothing is sent and the current one is posted',
   '`press <name> <keys…>` — raw keystrokes into a hand\'s terminal (`press scout 1 enter`; keys: digits, `enter`, `esc`, `tab`, `up`/`down`, `ctrl-c`, or literal text)',
   '`rescan` — re-check every hand for an open question dialog and (re)post it',
 ].join('\n');
@@ -226,7 +227,7 @@ export function isBareFamilyAlias(model: string): boolean {
 /**
  * Short, name-safe token for a model id: claude-opus-4-8 → opus-4-8,
  * global.anthropic.claude-sonnet-4-5 → sonnet-4-5. Kept short: it is part of
- * the bot's Zulip name and email.
+ * the bot's Matrix name and email.
  */
 export function modelSlug(model: string): string {
   let s = model.toLowerCase();
@@ -297,7 +298,7 @@ export function buildPressCommand(target: string | undefined, keys: string | und
   return { kind: 'press', target, keys: list };
 }
 
-/** Zulip mention tokens as they appear in raw markdown: @**Name**, @**Name|42**, @_**Name** (silent). */
+/** Legacy (Zulip) mention tokens: @**Name**, @**Name|42**, @_**Name**. Matrix mentions are handled in control.ts. */
 const MENTION_RE = /^@_?\*\*[^*]+\*\*/;
 
 /** Strip leading @-mentions and surrounding whitespace. */
@@ -328,6 +329,7 @@ export function parseCommand(body: string): Command {
       let friendly: string | undefined;
       let effort: string | undefined;
       let engine: 'claude' | 'codex' | undefined;
+      let from: string | undefined;
       for (const tok of tokens.slice(1)) {
         const kv = tok.match(/^([a-z]+)=(.*)$/);
         if (kv) {
@@ -339,6 +341,13 @@ export function parseCommand(body: string): Command {
           else if (key === 'name') friendly = value;
           else if (key === 'effort') effort = value.toLowerCase();
           else if (key === 'model') model = value;
+          else if (key === 'from') {
+            // A session id (UUID) or an absolute .jsonl path; actions check where it is.
+            if (!/^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\/[A-Za-z0-9._\/-]+\.jsonl)$/i.test(value)) {
+              return { kind: 'help', error: 'from= takes a session id or an absolute .jsonl path' };
+            }
+            from = value;
+          }
           else return { kind: 'help', error: `unknown option \`${key}=\`` };
         } else if (!model) {
           model = tok;
@@ -347,7 +356,8 @@ export function parseCommand(body: string): Command {
         }
       }
       const command = buildSpawnCommand(model, friendly, effort, engine);
-      return command.kind === 'spawn' && engine ? { ...command, engine } : command;
+      if (command.kind !== 'spawn') return command;
+      return { ...command, ...(engine ? { engine } : {}), ...(from ? { from } : {}) };
     }
     case 'model': {
       if (!tokens[1]) return { kind: 'help', error: 'model needs a hand — `model <hand> [<model>] [effort=...]`' };
@@ -383,10 +393,9 @@ export function parseCommand(body: string): Command {
         const token = tokens[i].toLowerCase();
         if (token === 'by' && tokens[i + 1]?.toLowerCase() === 'size' && !cmd.bySize) {
           cmd.bySize = true; i++;
-        } else if (cmd.creator === undefined && (token === 'mine' || token === 'by=unknown' || /^by=[1-9][0-9]*$/.test(token))) {
-          cmd.creator = token === 'mine' ? 'mine' : token === 'by=unknown' ? 'unknown' : Number(token.slice(3));
-          if (typeof cmd.creator === 'number' && !Number.isSafeInteger(cmd.creator)) return { kind: 'help', error: 'Invalid creator user ID.' };
-        } else return { kind: 'help', error: 'Use list stopped [mine|by=<user-id>|by=unknown] [by size].' };
+        } else if (cmd.creator === undefined && (token === 'mine' || token === 'by=unknown' || /^by=@[a-z0-9._=\-/+]+:[A-Za-z0-9.\-]+(:\d+)?$/.test(token))) {
+          cmd.creator = token === 'mine' ? 'mine' : token === 'by=unknown' ? 'unknown' : token.slice(3);
+        } else return { kind: 'help', error: 'Use list stopped [mine|by=<@user:server>|by=unknown] [by size].' };
       }
       return cmd;
     }

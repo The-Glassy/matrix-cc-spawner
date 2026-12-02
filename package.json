@@ -1,10 +1,10 @@
 {
-  "name": "zulip-cc-spawner",
+  "name": "matrix-cc-spawner",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Zulip bot that spawns, tracks and reaps Claude Code sessions in tmux, each talking to Zulip through mcpl-cc-bridge + zulip_mcp.",
+  "description": "Matrix bot that spawns, tracks and reaps Claude Code and Codex sessions (\"hands\") in tmux, each a Matrix user talking through mcpl-cc-bridge + matrix-mcp.",
   "main": "./dist/src/main.js",
   "scripts": {
     "build": "tsc",

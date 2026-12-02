@@ -1,29 +1,30 @@
 /**
- * Authorization. Fail closed on every uncertain path: stream not allow-listed,
- * group lookup failed, empty allow-lists.
+ * Authorization. Fail closed on every uncertain path: room not allow-listed,
+ * empty allow-lists.
  *
- * Order: stream gate (stream messages) → resident leg (bot senders) → user legs
- * (allowedUsers, then allowedGroups via Zulip's recursive membership check).
+ * Order: room gate (room messages) → resident leg (agent senders) → user leg
+ * (allowedUsers). Matrix has no server-side groups we could ask, so there is
+ * no group leg.
  */
-import type { ZulipClient } from './zulip.js';
 
 export interface Invoker {
-  userId: number;
-  /** Full name, for audit strings. */
+  /** Matrix user id, e.g. @mk:smartie.team. */
+  userId: string;
+  /** Display name, for audit strings. */
   name: string;
-  /** 'resident' = a bot sender (another agent), 'user' = a human. */
+  /** 'resident' = an agent sender (another bot, or a hand), 'user' = a person. */
   kind: 'user' | 'resident';
 }
 
+/** Where a command came from; replies go back there. A direct chat is a room too. */
 export type Where =
-  | { kind: 'stream'; streamName: string; streamId: number; topic: string }
-  | { kind: 'dm'; userIds: number[] };
+  | { kind: 'room'; roomId: string; roomName: string; threadId?: string }
+  | { kind: 'dm'; roomId: string; userIds: string[] };
 
 export interface AuthConfig {
-  allowedStreams: string[];
-  allowedUsers: number[];
-  allowedGroups: number[];
-  allowedResidents: (number | '*')[];
+  allowedRooms: string[];
+  allowedUsers: string[];
+  allowedResidents: (string | '*')[];
 }
 
 export interface AuthResult {
@@ -31,55 +32,20 @@ export interface AuthResult {
   reason?: string;
 }
 
-export type GroupCheck = (groupId: number, userId: number) => Promise<boolean>;
-
-/** `"*"` allows every stream the spawner is subscribed to (it hears no others). */
-export function streamAllowed(streamName: string, cfg: Pick<AuthConfig, 'allowedStreams'>): boolean {
-  const s = streamName.toLowerCase();
-  return cfg.allowedStreams.some((a) => a === '*' || a.toLowerCase() === s);
+/** `"*"` allows every room the spawner has joined (it joins only on an allowed user's invitation). */
+export function roomAllowed(roomId: string, cfg: Pick<AuthConfig, 'allowedRooms'>): boolean {
+  return cfg.allowedRooms.some((a) => a === '*' || a === roomId);
 }
 
-export async function isAllowed(inv: Invoker, where: Where, cfg: AuthConfig, isMember: GroupCheck): Promise<AuthResult> {
-  if (where.kind === 'stream' && !streamAllowed(where.streamName, cfg)) {
-    return { ok: false, reason: `#${where.streamName} is not allow-listed for the spawner` };
+export async function isAllowed(inv: Invoker, where: Where, cfg: AuthConfig): Promise<AuthResult> {
+  if (where.kind === 'room' && !roomAllowed(where.roomId, cfg)) {
+    return { ok: false, reason: 'this room is not allow-listed for the spawner' };
   }
   if (inv.kind === 'resident') {
     return cfg.allowedResidents.includes('*') || cfg.allowedResidents.includes(inv.userId)
       ? { ok: true }
-      : { ok: false, reason: 'this bot is not allow-listed to drive the spawner' };
+      : { ok: false, reason: 'this agent is not allow-listed to drive the spawner' };
   }
   if (cfg.allowedUsers.includes(inv.userId)) return { ok: true };
-  if (cfg.allowedGroups.length === 0) {
-    return { ok: false, reason: 'you are not allow-listed — ask the operator to configure the spawner' };
-  }
-  let lookupFailed = false;
-  for (const g of cfg.allowedGroups) {
-    try {
-      if (await isMember(g, inv.userId)) return { ok: true };
-    } catch {
-      lookupFailed = true;
-    }
-  }
-  return {
-    ok: false,
-    reason: lookupFailed ? 'could not verify your group membership' : 'you are not in an allow-listed group',
-  };
-}
-
-const GROUP_CACHE_TTL_MS = 60_000;
-
-/** Recursive group membership via the spawner bot's own API access, cached 60s. */
-export class GroupChecker {
-  private cache = new Map<string, { member: boolean; at: number }>();
-
-  constructor(private readonly client: ZulipClient) {}
-
-  check: GroupCheck = async (groupId, userId) => {
-    const key = `${groupId}:${userId}`;
-    const hit = this.cache.get(key);
-    if (hit && Date.now() - hit.at < GROUP_CACHE_TTL_MS) return hit.member;
-    const member = await this.client.isGroupMember(groupId, userId);
-    this.cache.set(key, { member, at: Date.now() });
-    return member;
-  };
+  return { ok: false, reason: 'you are not allow-listed — ask the operator to configure the spawner' };
 }

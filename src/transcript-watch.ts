@@ -1,6 +1,6 @@
 /**
  * TranscriptWatcher (ported from cc-spawner) — surfaces a hand's invisible
- * session events in its home topic:
+ * session events in its home room:
  *
  *  - `model_refusal_fallback` / `model_consent_fallback`: Claude Code silently
  *    switched the session to a fallback model (observed sticky).
@@ -37,11 +37,12 @@ import type { SessionPane, Tmux } from './tmux.js';
 
 const log = (msg: string) => console.log(`${new Date().toISOString()} [transcript] ${msg}`);
 
-/** ~/.claude/projects/<slug>/<id>.jsonl, slug = cwd with every non-alphanumeric
- *  replaced by '-' (Claude Code's project dir naming). */
-export function transcriptPath(agentsHome: string, projectDir: string, sessionId: string): string {
+/** <claude dir>/projects/<slug>/<id>.jsonl, slug = cwd with every non-alphanumeric
+ *  replaced by '-' (Claude Code's project dir naming). The claude dir is
+ *  CLAUDE_CONFIG_DIR when the hands have one (claudeConfigDir), else ~/.claude. */
+export function transcriptPath(agentsHome: string, projectDir: string, sessionId: string, claudeDir = join(agentsHome, '.claude')): string {
   const slug = projectDir.replace(/[^A-Za-z0-9]/g, '-');
-  return join(agentsHome, '.claude', 'projects', slug, `${sessionId}.jsonl`);
+  return join(claudeDir, 'projects', slug, `${sessionId}.jsonl`);
 }
 
 const isPermission = (entry: BotEntry): boolean => entry.pendingQuestion?.questions[0]?.kind === 'permission';
@@ -78,7 +79,7 @@ const FREE_ROWS = 2;
 /** Resizes for one look at a prompt: 24 rows doubled this often is past any limit. */
 const MAX_GROW_STEPS = 8;
 
-/** An answer from Zulip (not raw `press` keys) went to this permission prompt's
+/** An answer from Matrix (not raw `press` keys) went to this permission prompt's
  *  post. One post takes one answer: whatever is on screen after it — the same
  *  prompt because the key did not take, or a request that reads the same — is
  *  not answered on the strength of that post again. This is `answered`, set
@@ -86,7 +87,7 @@ const MAX_GROW_STEPS = 8;
  *  last (`answeredWith`, which raw keys overwrite) says nothing about it. (A
  *  record saved before `answered` existed counts by that label: it can only
  *  make a post take no further answer.) */
-export const answeredFromZulip = (pending: PendingQuestion): boolean =>
+export const answeredFromChat = (pending: PendingQuestion): boolean =>
   pending.questions[0]?.kind === 'permission' &&
   (pending.answered === true || (pending.answered === undefined && pending.answeredWith !== undefined && !pending.answeredWith.startsWith('keys ')));
 
@@ -146,7 +147,7 @@ export class TranscriptWatcher {
   /** Per hand (tmux session): the pane its screen was last read from, proven
    *  its own in the tmux command that read it (look). Keys go to that pane. */
   private readonly panes = new Map<string, string>();
-  /** Hands whose home topic was told that their pane cannot be told. */
+  /** Hands whose home room was told that their pane cannot be told. */
   private readonly paneless = new Set<string>();
   /**
    * This run of the spawner. A post of a permission prompt takes an answer
@@ -162,13 +163,13 @@ export class TranscriptWatcher {
     private readonly host: AgentHost,
     private readonly tmux: Tmux,
     private readonly notifier: Notifier,
-    private readonly paths: { agentsHome: string; projectDir: string },
+    private readonly paths: { agentsHome: string; projectDir: string; claudeConfigDir?: string },
     private readonly spawnerName: () => string,
     private readonly fit: PaneFit = DEFAULT_FIT,
   ) {}
 
   transcriptPath(sessionId: string, workDir?: string): string {
-    return transcriptPath(this.paths.agentsHome, workDir ?? this.paths.projectDir, sessionId);
+    return transcriptPath(this.paths.agentsHome, workDir ?? this.paths.projectDir, sessionId, this.paths.claudeConfigDir);
   }
 
   async sweep(): Promise<void> {
@@ -436,7 +437,7 @@ export class TranscriptWatcher {
     if (!pane) return;
     const dialog = await this.identify(entry, pane);
     if (dialog.kind === 'review') {
-      // Only auto-confirm reviews of dialogs we drove from Zulip.
+      // Only auto-confirm reviews of dialogs we drove from Matrix.
       if (entry.pendingQuestion) {
         log(`${entry.personaName}: dialog on review screen — confirming submit`);
         await this.confirmReview(entry);
@@ -447,10 +448,10 @@ export class TranscriptWatcher {
       if (entry.pendingQuestion && sameDialog(entry.pendingQuestion, dialog.q)) {
         // Posted already — unless the post failed: retry it every sweep. And
         // unless that post takes no answer any more while the prompt is still
-        // there, which then gets a new one: an answer from Zulip went to it
+        // there, which then gets a new one: an answer from Matrix went to it
         // (actions.answer), or it was made by an earlier run of the spawner,
         // or for another pane.
-        if (entry.pendingQuestion.messageId === undefined || answeredFromZulip(entry.pendingQuestion) || this.lapsed(entry, entry.pendingQuestion, dialog.q)) {
+        if (entry.pendingQuestion.messageId === undefined || answeredFromChat(entry.pendingQuestion) || this.lapsed(entry, entry.pendingQuestion, dialog.q)) {
           await this.announceQuestion(entry, dialog);
         }
         return;
@@ -480,7 +481,7 @@ export class TranscriptWatcher {
   }
 
   /** The hand's pane cannot be told (or keyed alone): its prompts are not
-   *  read and take no answer until it can. Its home topic is told once per
+   *  read and take no answer until it can. Its home room is told once per
    *  such spell — once the telling got through. */
   private async paneLost(entry: BotEntry, err: HandPaneError): Promise<void> {
     if (this.paneless.has(entry.tmuxSession)) return;
@@ -498,7 +499,7 @@ export class TranscriptWatcher {
       const denied = /^(no|deny|reject|esc)/i.test(pending.answeredWith ?? '');
       const icon = pending.answeredWith ? (denied ? '🚫' : '✅') : 'ℹ️';
       const status = pending.answeredWith
-        ? `is resolved — **${pending.answeredWith}** sent from Zulip`
+        ? `is resolved — **${pending.answeredWith}** sent from Matrix`
         : 'is no longer on screen';
       await this.post(entry, `${icon} **${entry.personaName}**'s permission prompt (${q.title ?? 'tool use'}) ${status}.`);
     }
@@ -602,7 +603,7 @@ export class TranscriptWatcher {
 
   /** Post the dialog and make it the hand's pending one. A long permission
    *  request goes out whole over a few posts; a very long one as its two ends
-   *  (not approved from Zulip on that) unless `full` — then all of it. It
+   *  (not approved from Matrix on that) unless `full` — then all of it. It
    *  counts as posted only when every post went out: until then it takes no
    *  answer and is posted again at the next sweep. */
   async announceQuestion(entry: BotEntry, dialog: PaneDialog & { kind: 'question' }, full = false): Promise<boolean> {
@@ -656,8 +657,8 @@ export class TranscriptWatcher {
       const what = dialog.q.kind === 'permission' ? 'permission prompt' : 'question';
       const posted = await this.announceQuestion(entry, dialog, true);
       return posted
-        ? `its ${what}, as its screen shows it now, is posted in its home topic${dialog.q.requiresTerminal ? ' (it takes no answer from here yet — the post says why)' : ' — answer that post'}.`
-        : `its ${what} is open, but I could not post it in its home topic; I will retry.`;
+        ? `its ${what}, as its screen shows it now, is posted in its home room${dialog.q.requiresTerminal ? ' (it takes no answer from here yet — the post says why)' : ' — answer that post'}.`
+        : `its ${what} is open, but I could not post it in its home room; I will retry.`;
     }
     if (dialog.kind === 'review') return 'its dialog is on the final review screen; `rescan` confirms it.';
     if (isPermission(entry)) {
@@ -691,7 +692,7 @@ export class TranscriptWatcher {
           lines.push(`**${entry.personaName}** — ${what} already posted, still waiting (${hint}).`);
         } else {
           const posted = await this.announceQuestion(entry, dialog);
-          const status = posted ? 'posted in its home topic' : 'could not post in its home topic; will retry';
+          const status = posted ? 'posted in its home room' : 'could not post in its home room; will retry';
           lines.push(`**${entry.personaName}** — open ${what} found, ${status}.`);
         }
       } else if (dialog.kind === 'review') {

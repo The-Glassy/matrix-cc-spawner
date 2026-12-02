@@ -1,0 +1,16 @@
+# ~/.config/systemd/user/mxspawner-tmux.service — the hands' tmux server, apart from the spawner.
+# tmux -D (>= 3.2) stays in the foreground. Stopping this unit DOES stop every hand.
+[Unit]
+Description=tmux server for the Matrix CC spawner's hands
+
+[Service]
+RuntimeDirectory=mxspawner
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/tmux -D -S %t/mxspawner/tmux.sock
+Restart=always
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

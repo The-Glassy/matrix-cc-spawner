@@ -9,17 +9,16 @@ import { parseCommand } from '../src/commands.js';
 import type { SpawnerConfig } from '../src/config.js';
 import { LocalHost, SudoHost, type AgentHost } from '../src/host.js';
 import { ClaudeLauncher } from '../src/launcher.js';
-import { splitContent, ZulipNotifier, type Notifier } from '../src/notifier.js';
+import { MatrixNotifier, splitContent, type MatrixSender, type Notifier } from '../src/notifier.js';
 import type { Provisioner } from '../src/provision.js';
 import { Reaper } from '../src/reaper.js';
 import { Registry, type BotEntry } from '../src/registry.js';
 import { Tmux } from '../src/tmux.js';
 import { TranscriptWatcher } from '../src/transcript-watch.js';
-import type { ZulipClient } from '../src/zulip.js';
-import { integrationTest, testConfig, tmp, withHandPanes } from './helpers.js';
+import { fakeProvisioner, homeWhere, integrationTest, testConfig, tmp, withHandPanes } from './helpers.js';
 
-const home: Where = { kind: 'stream', streamName: 'cc-hands', streamId: 7, topic: 'release' };
-const tester: Invoker = { userId: 1, name: 'Tester', kind: 'user' };
+const home: Where = homeWhere;
+const tester: Invoker = { userId: '@tester:test', name: 'Tester', kind: 'user' };
 
 class Posts implements Notifier {
   out: string[] = [];
@@ -38,13 +37,7 @@ class Posts implements Notifier {
   async dm() {}
 }
 
-const provisioner = {
-  async ensure(_f: string, short: string) {
-    return { bot: { userId: 100, email: `${short}-bot@example.org`, apiKey: 'k' }, created: true };
-  },
-  async subscribe() {},
-  credsFor: () => ({ email: 'b@example.org', key: 'k', site: 'https://chat.example.org' }),
-} as unknown as Provisioner;
+const provisioner = fakeProvisioner() as unknown as Provisioner;
 
 function core(opts: { tmux: Tmux; launcher: ClaudeLauncher; host?: AgentHost; registry?: Registry; cfg?: Partial<SpawnerConfig> }) {
   const dir = tmp();
@@ -55,7 +48,7 @@ function core(opts: { tmux: Tmux; launcher: ClaudeLauncher; host?: AgentHost; re
   const watcher = new TranscriptWatcher(registry, host, withHandPanes(opts.tmux, registry), posts, { agentsHome: dir, projectDir: dir }, () => 'CC Spawner');
   const actions = new SpawnerActions({
     config: cfg, registry, host, tmux: opts.tmux, provisioner, launcher: opts.launcher, notifier: posts, watcher,
-    groupCheck: async () => false, realm: 'https://chat.example.org',
+    realm: 'smartie.test',
   });
   const run = (text: string, invoker: Invoker = tester) => actions.run({ cmd: parseCommand(text), body: text, where: home, invoker });
   return { registry, posts, run, cfg };
@@ -92,9 +85,9 @@ test('revival refuses to start fresh when the transcript check itself fails', as
   const dir = tmp();
   const registry = new Registry(join(dir, 'r.json'));
   registry.add({
-    suffix: 'old', personaName: 'Claude-Code-opus-5-5-old', botUserId: 100, botEmail: 'b@example.org', tmuxSession: 'cc-opus-5-5-old',
-    streamName: 'cc-hands', streamId: 7, topic: 'release', handDir: '/x', model: 'claude-opus-5-5', sessionId: 'prior',
-    spawnedBy: { userId: 1, username: 'Tester' }, spawnedAt: '2026-01-01T00:00:00Z', lastActivity: '2026-01-01T00:00:00Z',
+    suffix: 'old', personaName: 'Claude-Code-opus-5-5-old', botUserId: '@cc-opus-5-5-old:test', tmuxSession: 'cc-opus-5-5-old',
+    roomName: 'cc-hands', roomId: '!home:test', handDir: '/x', model: 'claude-opus-5-5', sessionId: 'prior',
+    spawnedBy: { userId: '@tester:test', username: 'Tester' }, spawnedAt: '2026-01-01T00:00:00Z', lastActivity: '2026-01-01T00:00:00Z',
     status: 'reaped', seedFile: '/x/seed',
   } satisfies BotEntry);
   const host = new LocalHost();
@@ -134,7 +127,7 @@ integrationTest('a missing env file stops the launch instead of running claude w
   await assert.rejects(
     new ClaudeLauncher(cfg, tmux).launch({
       personaName: 'p', model: 'claude-opus-5-5', sessionId: 'nope', resume: false, tmuxSession: 'cc-noenv',
-      bridgeConfig: join(dir, 'b.json'), seedFile: seed, spawnedBy: 'x', streamName: 's', topic: 't',
+      bridgeConfig: join(dir, 'b.json'), seedFile: seed, spawnedBy: 'x', roomName: 's', roomId: '!r:test',
     }),
     /exited during startup/,
   );
@@ -147,7 +140,7 @@ integrationTest('a missing seed file stops the launch', async () => {
   await assert.rejects(
     new ClaudeLauncher(cfg, tmux).launch({
       personaName: 'p', model: 'claude-opus-5-5', sessionId: 'nope2', resume: false, tmuxSession: 'cc-noseed',
-      bridgeConfig: join(dir, 'b.json'), seedFile: join(dir, 'missing.md'), spawnedBy: 'x', streamName: 's', topic: 't',
+      bridgeConfig: join(dir, 'b.json'), seedFile: join(dir, 'missing.md'), spawnedBy: 'x', roomName: 's', roomId: '!r:test',
     }),
     /exited during startup/,
   );
@@ -169,9 +162,9 @@ test('a dialog post that failed is retried on the next sweep', async () => {
   const dir = tmp();
   const registry = new Registry(join(dir, 'r.json'));
   registry.add({
-    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: 100, botEmail: 'b@example.org', tmuxSession: 'cc-x',
-    streamName: 'cc-hands', streamId: 7, topic: 'release', handDir: '/x', model: 'claude-opus-5-5', sessionId: 's',
-    spawnedBy: { userId: 1, username: 'Tester' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(),
+    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: '@cc-x:test', tmuxSession: 'cc-x',
+    roomName: 'cc-hands', roomId: '!home:test', handDir: '/x', model: 'claude-opus-5-5', sessionId: 's',
+    spawnedBy: { userId: '@tester:test', username: 'Tester' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(),
     status: 'alive', seedFile: '/x/seed', transcriptOffset: 0,
   });
   const posts = new Posts();
@@ -201,37 +194,46 @@ test('notifier: long content is split on lines; failures are swallowed', async (
   assert.deepEqual(splitContent(''), ['(empty)']);
   assert.ok(splitContent('y'.repeat(12000), 5000).every((c) => c.length <= 5000));
 
-  const sent: string[] = [];
-  const client = {
-    sendStream: async (_s: string, _t: string, c: string) => {
-      sent.push(c);
-      return sent.length;
+  const sent: { roomId: string; body: string; mentions?: string[] }[] = [];
+  const sender: MatrixSender = {
+    send: async (roomId, body, opts) => {
+      sent.push({ roomId, body, mentions: opts?.mentions });
+      return `$e${sent.length}`;
     },
-    sendDm: async () => {
+    // The post's server time comes from its own event: the first chunk's.
+    serverTime: async (_r, eventId) => 1_000 + Number(eventId.slice(2)),
+    directRoom: async () => {
       throw new Error('DMs disabled');
     },
-  } as unknown as ZulipClient;
-  const n = new ZulipNotifier(client);
-  assert.equal(await n.postHome({ streamName: 'cc-hands', topic: 't' }, lines.join('\n')), 1);
+  };
+  const n = new MatrixNotifier(sender);
+  assert.equal(await n.postHome({ roomId: '!home:test', roomName: 'cc-hands' }, lines.join('\n')), 1_001);
   assert.ok(sent.length >= 2);
-  await n.dm([1], 'hello'); // must not throw
-  await n.reply({ kind: 'dm', userIds: [1] }, 'hello');
+  assert.ok(sent.every((m) => m.roomId === '!home:test' && Array.isArray(m.mentions) && m.mentions.length === 0),
+    'notices mention nobody unless asked to');
+  await n.dm(['@tester:test'], 'hello'); // must not throw
+  await n.reply({ kind: 'dm', roomId: '!dm:test', userIds: ['@tester:test'] }, 'hello');
+  assert.equal(sent.at(-1)!.roomId, '!dm:test');
+
+  // A failed send is swallowed and reports "not posted".
+  const failing = new MatrixNotifier({ ...sender, send: async () => { throw new Error('M_FORBIDDEN'); } });
+  assert.equal(await failing.postHome({ roomId: '!home:test', roomName: 'cc-hands' }, 'x'), undefined);
 });
 
 test('with allowedResidents "*", any bot may drive the spawner, but never one of its own hands', async () => {
   const dir = tmp();
   const registry = new Registry(join(dir, 'r.json'));
   registry.add({
-    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: 100, botEmail: 'b@example.org', tmuxSession: 'cc-x',
-    streamName: 'cc-hands', streamId: 7, topic: 'release', handDir: '/x', model: 'claude-opus-5-5', sessionId: 's',
-    spawnedBy: { userId: 1, username: 'Tester' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(),
+    suffix: 'scout', personaName: 'Claude-Code-opus-5-5-scout', botUserId: '@cc-x:test', tmuxSession: 'cc-x',
+    roomName: 'cc-hands', roomId: '!home:test', handDir: '/x', model: 'claude-opus-5-5', sessionId: 's',
+    spawnedBy: { userId: '@tester:test', username: 'Tester' }, spawnedAt: new Date().toISOString(), lastActivity: new Date().toISOString(),
     status: 'alive', seedFile: '/x/seed',
   });
   const tmux = { hasSession: async () => true, listSessions: async () => ['cc-x'] } as unknown as Tmux;
   const launcher = {} as unknown as ClaudeLauncher;
   const c = core({ tmux, launcher, registry, cfg: { allowedResidents: ['*'] } });
-  const otherBot: Invoker = { userId: 777, name: 'Helper Bot', kind: 'resident' };
-  const ownHand: Invoker = { userId: 100, name: 'Claude-Code-opus-5-5-scout', kind: 'resident' };
+  const otherBot: Invoker = { userId: '@helper:test', name: 'Helper Bot', kind: 'resident' };
+  const ownHand: Invoker = { userId: '@cc-x:test', name: 'Claude-Code-opus-5-5-scout', kind: 'resident' };
   assert.match((await c.run('list', otherBot)).content, /scout/);
   assert.match((await c.run('list', ownHand)).content, /Spawned hands cannot drive the spawner/);
 });

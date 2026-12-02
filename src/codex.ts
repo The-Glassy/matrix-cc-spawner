@@ -2,8 +2,8 @@ import { join, dirname } from 'node:path';
 import type { SpawnerConfig } from './config.js';
 import type { AgentHost } from './host.js';
 import type { Tmux } from './tmux.js';
-import { shq, type LaunchRequest } from './launcher.js';
-import { handPaths, renderBridgeConfig } from './handfiles.js';
+import { scopeUnit, shq, type LaunchRequest } from './launcher.js';
+import { handPaths, matrixEnv } from './handfiles.js';
 
 export const inferEngine = (model: string): 'codex' | 'claude' => /^gpt-/i.test(model) ? 'codex' : 'claude';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -12,25 +12,30 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * f7030a7e, Copyright 2026 antra-tess (MIT; see NOTICE). */
 export function codexArgs(cfg: SpawnerConfig, req: LaunchRequest): string[] {
   const p = handPaths(cfg.handsDir, req.tmuxSession, dirname(req.bridgeConfig));
-  const transport = (renderBridgeConfig(cfg, req.tmuxSession, req.streamName, p, req.workDir) as {
-    servers: { zulip: { transport: { command: string; args: string[]; env: Record<string, string> } } };
-  }).servers.zulip.transport;
-  const env = { ...transport.env, HOME: cfg.agentsHome, MCPL_ENABLED: 'false' };
-  const args = req.resume && req.sessionId ? ['resume'] : [];
+  // Plain MCP (Codex is no MCPL host): the same matrix-mcp, device and store
+  // as a Claude hand's, tools only; the spawner's wake queue delivers mentions.
+  const transport = { command: cfg.matrixMcpBin, args: ['serve'], env: matrixEnv(cfg, p) };
+  const env = { ...transport.env, HOME: cfg.agentsHome };
+  // A fork starts a new session from an earlier one (`codex fork <id>`); a revival resumes its own.
+  const args = req.forkFrom ? ['fork'] : req.resume && req.sessionId ? ['resume'] : [];
   args.push('--dangerously-bypass-approvals-and-sandbox', `--model=${req.model}`);
   if (req.effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(req.effort)}`);
-  args.push('-c', `mcp_servers.zulip.command=${JSON.stringify(transport.command)}`,
-    '-c', `mcp_servers.zulip.args=${JSON.stringify(transport.args)}`,
-    '-c', `mcp_servers.zulip.env={${Object.entries(env).map(([k,v]) => `${k}=${JSON.stringify(v)}`).join(',')}}`);
+  args.push('-c', `mcp_servers.matrix.command=${JSON.stringify(transport.command)}`,
+    '-c', `mcp_servers.matrix.args=${JSON.stringify(transport.args)}`,
+    '-c', `mcp_servers.matrix.env={${Object.entries(env).map(([k,v]) => `${k}=${JSON.stringify(v)}`).join(',')}}`);
   args.push('--');
-  if (req.resume && req.sessionId) args.push(req.sessionId);
+  if (req.forkFrom) args.push(req.forkFrom);
+  else if (req.resume && req.sessionId) args.push(req.sessionId);
   return args;
 }
 
 export function codexCommand(cfg: SpawnerConfig, req: LaunchRequest): string {
   return [
     ...(cfg.agentsEnvFile ? [`set -a && . ${shq(cfg.agentsEnvFile)} && set +a &&`] : []),
-    `test -r ${shq(req.seedFile)} && exec env HOME=${shq(cfg.agentsHome)} CODEX_HOME=${shq(join(cfg.agentsHome, '.codex'))}`,
+    `test -r ${shq(req.seedFile)} && exec`,
+    ...(cfg.handMemoryMax ? ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=${shq(scopeUnit(req.tmuxSession))}`,
+      '-p', shq(`MemoryMax=${cfg.handMemoryMax}`), '-p', 'MemorySwapMax=0'] : []),
+    `env HOME=${shq(cfg.agentsHome)} CODEX_HOME=${shq(join(cfg.agentsHome, '.codex'))}`,
     shq(cfg.codexBin ?? 'codex'), ...codexArgs(cfg, req).map(shq), `"$(cat ${shq(req.seedFile)})"`,
   ].join(' ');
 }
@@ -65,8 +70,10 @@ export function discoverRollout(root: string, since: number, cwd: string): strin
   return ids.size === 1 ? [...ids][0] : undefined;
 }
 
-export function codexScreen(pane: string): 'login' | 'trust' | 'deprecated' | 'enter' | 'ready' | 'unknown' {
+export function codexScreen(pane: string): 'login' | 'trust' | 'deprecated' | 'enter' | 'fork-dir' | 'ready' | 'unknown' {
   if (/Sign in with ChatGPT|codex login/i.test(pane)) return 'login';
+  // `codex fork` from another directory asks which one to work in: the hand's own (current).
+  if (/Use session directory/i.test(pane) && /Use current directory/i.test(pane)) return 'fork-dir';
   if (/trust.*(?:directory|folder)|Do you trust|Is this a project you created or one you trust/i.test(pane)) return 'trust';
   if (/Use existing model/i.test(pane)) return 'deprecated';
   if (/Press enter to continue/i.test(pane)) return 'enter';
@@ -87,6 +94,7 @@ export class CodexLauncher {
       if (screen === 'ready') { ready = true; break; }
       if (screen === 'deprecated') await this.tmux.sendKeys(req.tmuxSession, 'Down', 'Enter');
       if (screen === 'trust' || screen === 'enter') await this.tmux.sendKeys(req.tmuxSession, 'Enter');
+      if (screen === 'fork-dir') await this.tmux.sendKeys(req.tmuxSession, 'Down', 'Enter');
       await sleep(2000);
     }
     if (!ready) throw new Error('Codex startup timed out after 90 seconds.');
